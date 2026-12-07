@@ -228,6 +228,7 @@ class JobManager:
         self._cv = threading.Condition()
         self._buckets: dict[str, str] = {}
         self._busy: set[str] = set()
+        self._heavy_active = False
         self._targets: dict[str, str] = {}
         # Set by shutdown(): after that point new submits are refused so a
         # quitting app cannot start work it will never let finish.
@@ -563,7 +564,11 @@ class JobManager:
         while True:
             with self._cv:
                 while True:
-                    jid = next((i for i in self._q if self._buckets[i] not in self._busy), None)
+                    jid = next((
+                        i for i in self._q
+                        if self._buckets[i] not in self._busy
+                        and not (self.jobs[i].heavy and self._heavy_active)
+                    ), None)
                     if jid is not None:
                         break
                     self._cv.wait()
@@ -577,6 +582,8 @@ class JobManager:
                     self._forget_pending(jid)
                     self._cv.notify_all()
                     continue
+                if job.heavy:
+                    self._heavy_active = True
                 self._busy.add(bucket)
                 job.update(status="running", started=time.time(), phase="准备中")
             procs.bind(jid)
@@ -606,6 +613,8 @@ class JobManager:
                     procs.forget(jid)
                     self._forget_pending(jid)
                     with self._cv:
+                        if job.heavy:
+                            self._heavy_active = False
                         self._busy.remove(bucket)
                         self._buckets.pop(jid, None)
                         self._targets.pop(jid, None)

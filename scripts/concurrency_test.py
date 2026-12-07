@@ -17,7 +17,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from arca import engine, server, util
+from arca import engine, jobs, server, util
 from arca.settings import Settings
 import cdp
 from menu_test import UI, api
@@ -71,8 +71,10 @@ class ConcurrencyTests(unittest.TestCase):
     def compress(self, directory, name="archive", **extra):
         dest = self.root / directory
         dest.mkdir(exist_ok=True)
-        return self.request("/compress", dict(inputs=[str(self.source)], destDir=str(dest),
-                                             name=name, format="zip", **extra))
+        body = dict(inputs=[str(self.source)], destDir=str(dest),
+                    name=name, format="zip")
+        body.update(extra)
+        return self.request("/compress", body)
 
     def states(self):
         return {j["id"]: j for j in self.request("/jobs")["jobs"]}
@@ -82,6 +84,11 @@ class ConcurrencyTests(unittest.TestCase):
         self.wait(lambda: all(self.states()[i]["status"] not in ("queued", "running") for i in ids))
         self.wait(lambda: not self.ctx.manager._busy)
         return [self.states()[i] for i in ids]
+
+    def assert_scheduler_drained(self):
+        with self.ctx.manager._cv:
+            self.assertFalse(self.ctx.manager._heavy_active)
+            self.assertEqual(self.ctx.manager._busy, set())
 
     def assert_history(self, states):
         expected = {s["id"] for s in states if s["status"] == "done"}
@@ -134,6 +141,94 @@ class ConcurrencyTests(unittest.TestCase):
             self.assertEqual(code, 0, log)
         self.assert_history(final)
         print("REAL ENGINE: all five archives pass 7zz test; same-bucket started >= previous finished; history exact")
+
+    def test_max_level_jobs_serialize_and_light_skips(self):
+        first = self.compress("heavy-a", "first", format="7z", level=5)
+        self.wait(lambda: len(self.completed) == 1)
+        second = self.compress("heavy-b", "second", format="7z", level=5)
+        light = self.compress("light", "light", format="7z", level=3)
+        self.wait(lambda: len(self.completed) == 2)
+
+        states = self.states()
+        self.assertEqual(states[first["job"]["id"]]["status"], "running")
+        self.assertEqual(states[second["job"]["id"]]["status"], "queued")
+        self.assertEqual(states[light["job"]["id"]]["status"], "running")
+        with self.ctx.manager._cv:
+            self.assertTrue(self.ctx.manager._heavy_active)
+
+        self.release.set()
+        final = self.settled([first, second, light])
+        self.assertTrue(all(j["status"] == "done" for j in final), final)
+        self.assertGreaterEqual(final[1]["started"], final[0]["finished"])
+        self.assert_scheduler_drained()
+
+    def test_queued_heavy_cancel_does_not_acquire_permit(self):
+        first = self.compress("queued-heavy", "first", format="7z", level=5)
+        self.wait(lambda: len(self.completed) == 1)
+        queued = self.compress("queued-heavy", "queued", format="7z", level=5)
+        self.assertEqual(self.states()[queued["job"]["id"]]["status"], "queued")
+
+        self.request("/job/cancel", {"id": queued["job"]["id"]})
+        self.assertEqual(self.states()[queued["job"]["id"]]["status"], "cancelled")
+        with self.ctx.manager._cv:
+            self.assertTrue(self.ctx.manager._heavy_active)
+
+        self.release.set()
+        final = self.settled([first, queued])
+        self.assertEqual([j["status"] for j in final], ["done", "cancelled"])
+        self.assert_scheduler_drained()
+
+    def test_running_heavy_cancel_releases_permit(self):
+        first = self.compress("cancel-heavy-a", "first", format="7z", level=5)
+        self.wait(lambda: len(self.completed) == 1)
+        second = self.compress("cancel-heavy-b", "second", format="7z", level=5)
+        self.assertEqual(self.states()[second["job"]["id"]]["status"], "queued")
+
+        self.request("/job/cancel", {"id": first["job"]["id"]})
+        self.release.set()
+        final = self.settled([first, second])
+        self.assertEqual([j["status"] for j in final], ["cancelled", "done"])
+        self.assertGreaterEqual(final[1]["started"], final[0]["finished"])
+        self.assert_scheduler_drained()
+
+    def test_zstd_max_levels_serialize(self):
+        original = jobs.zst.compress
+        zstd_completed = []
+        zstd_release = threading.Event()
+        self.addCleanup(zstd_release.set)
+
+        def controlled_zstd(*args, **kwargs):
+            result = original(*args, **kwargs)
+            with self.lock:
+                zstd_completed.append(kwargs["level"])
+            if not zstd_release.wait(30):
+                raise AssertionError("test zstd completion boundary timed out")
+            return result
+
+        with patch.object(jobs.zst, "compress", side_effect=controlled_zstd):
+            first = self.compress("zstd-a", "first", format="tar.zst", level=4)
+            self.wait(lambda: len(zstd_completed) == 1)
+            second = self.compress("zstd-b", "second", format="tar.zst", level=5)
+            light = self.compress("zstd-light", "light", format="7z", level=3)
+            # New scheduler: the light 7z runs. Old scheduler: the second zstd
+            # runs instead. Either signal proves the worker made its choice.
+            self.wait(lambda: len(self.completed) == 1 or len(zstd_completed) == 2)
+            states = self.states()
+            self.assertEqual(states[first["job"]["id"]]["status"], "running")
+            self.assertEqual(states[second["job"]["id"]]["status"], "queued")
+            self.assertEqual(states[light["job"]["id"]]["status"], "running")
+            with self.ctx.manager._cv:
+                self.assertTrue(self.ctx.manager._heavy_active)
+
+            zstd_release.set()
+            self.release.set()
+            final = self.settled([first, second, light])
+            self.assertTrue(all(j["status"] == "done" for j in final), final)
+            self.assertEqual(zstd_completed, [4, 5])
+            self.assertGreaterEqual(final[1]["started"], final[0]["finished"])
+            for response in (first, second):
+                self.assertTrue(Path(response["target"]).is_file())
+            self.assert_scheduler_drained()
 
     def test_cancel_rolls_back_only_own_real_output(self):
         a = self.compress("cancel")
