@@ -24,7 +24,7 @@ from AppKit import (
     NSEvent, NSEventMaskLeftMouseDragged, NSEventMaskLeftMouseUp,
     NSEventModifierFlagControl, NSEventTypeLeftMouseDown,
     NSEventTypeLeftMouseDragged, NSEventTypeLeftMouseUp,
-    NSScreen, NSTerminateNow,
+    NSScreen, NSTerminateCancel, NSTerminateNow,
     NSViewMinYMargin, NSViewWidthSizable,
     NSWindow, NSWindowStyleMaskClosable, NSWindowStyleMaskFullSizeContentView,
     NSWindowStyleMaskMiniaturizable, NSWindowStyleMaskResizable, NSWindowStyleMaskTitled,
@@ -131,6 +131,11 @@ def handle_message(ctx, payload: dict) -> None:
     mid = payload.get("id")
     method = payload.get("method")
     params = payload.get("params") or {}
+    if method == "adaptiveHeartbeat":
+        heartbeat = getattr(ctx, "adaptive_heartbeat", None)
+        if heartbeat is not None:
+            heartbeat.accept_page_samples(params)
+        return
     try:
         if method == "pick":
             open_panel(ctx, params, mid)
@@ -633,6 +638,202 @@ def _js_value(view, js: str, timeout: float = 3.0):
     if not done.wait(timeout):
         return None
     return box.get("result")
+
+
+class _AdaptiveHeartbeat:
+    """Opt-in real WKWebView timer probe; never used by ordinary launches."""
+
+    _INIT = """(function () {
+      if (window.__arcaAdaptiveHeartbeat) return;
+      const state = { last: performance.now(), samples: [] };
+      window.__arcaAdaptiveHeartbeat = state;
+      state.timer = setInterval(function () {
+        const now = performance.now();
+        state.samples.push({ intervalMs: now - state.last, wallTime: Date.now() / 1000 });
+        state.last = now;
+      }, 50);
+    })()"""
+    _DRAIN = """(function () {
+      const state = window.__arcaAdaptiveHeartbeat;
+      if (!state) return;
+      const samples = state.samples;
+      state.samples = [];
+      window.webkit.messageHandlers.arca.postMessage(JSON.stringify({
+        method: 'adaptiveHeartbeat', params: { samples: samples, stop: false }
+      }));
+    })()"""
+    _STOP = """(function () {
+      const state = window.__arcaAdaptiveHeartbeat;
+      if (!state) return;
+      const samples = state.samples;
+      state.samples = [];
+      if (state.timer) clearInterval(state.timer);
+      state.timer = null;
+      window.webkit.messageHandlers.arca.postMessage(JSON.stringify({
+        method: 'adaptiveHeartbeat', params: { samples: samples, stop: true }
+      }));
+    })()"""
+
+    def __init__(self, ctx, path: str):
+        self.ctx = ctx
+        self.path = path
+        self.stop_path = path + ".stop"
+        self.stopping = threading.Event()
+        self.received_sample = threading.Event()
+        self.lock = threading.Lock()
+        self.fh = None
+        self.thread = None
+        self.termination_started = False
+
+    def _write(self, **fields):
+        row = {"wallTime": time.time(), "monotonicTime": time.monotonic(),
+               "intervalsMs": [], "intervalWallTimes": [],
+               "visible": False, "keyWindow": False, **fields}
+        with self.lock:
+            if self.fh is None:
+                return
+            self.fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            self.fh.flush()
+
+    def accept_page_samples(self, params):
+        """Receive atomic page batches on the main thread through ScriptBridge."""
+        raw = params.get("samples") if isinstance(params, dict) else []
+        samples = raw if isinstance(raw, list) else []
+        intervals = [float(sample["intervalMs"]) for sample in samples
+                     if isinstance(sample, dict)
+                     and isinstance(sample.get("intervalMs"), (int, float))
+                     and sample["intervalMs"] >= 0]
+        wall_times = [float(sample["wallTime"]) for sample in samples
+                      if isinstance(sample, dict)
+                      and isinstance(sample.get("wallTime"), (int, float))]
+        window = self.ctx.window
+        self._write(intervalsMs=intervals, intervalWallTimes=wall_times,
+                    visible=bool(window.isVisible()), keyWindow=bool(window.isKeyWindow()))
+        self.received_sample.set()
+        if isinstance(params, dict) and params.get("stop"):
+            self._close()
+            NSApp.terminate_(None)
+
+    def _drain(self, on_main=False, stop=False):
+        """Fire-and-forget: never wait for a WebKit callback on the main thread."""
+        try:
+            request = lambda: eval_js(self.ctx, self._STOP if stop else self._DRAIN)
+            request() if on_main else _run_on_main(request, 3.0)
+        except Exception as exc:  # noqa: BLE001 - diagnostic must not kill Arca
+            self._write(error=repr(exc))
+
+    def _request_quit_if_ready(self):
+        if not os.path.isfile(self.stop_path):
+            return False
+        try:
+            os.remove(self.stop_path)
+        except OSError:
+            pass
+        _run_on_main(self.stop_from_main)
+        return True
+
+    def _fail_wait(self, label):
+        """Retain native and existing page-ready evidence until diagnostic shutdown."""
+        try:
+            def native_state():
+                web = self.ctx.web
+                return ({
+                    "url": str(web.URL().absoluteString()) if web.URL() else None,
+                    "title": str(web.title() or ""),
+                    "loading": bool(web.isLoading()),
+                    "uiReady": self.ctx.ui_ready.is_set(),
+                    "uiReadyChecks": dict(getattr(self.ctx, "ui_ready_checks", {}) or {}),
+                }, bool(self.ctx.window.isVisible()), bool(self.ctx.window.isKeyWindow()))
+            native, visible, key = _run_on_main(native_state, 3.0)
+            self._write(error=label, visible=visible, keyWindow=key, nativeDebug=native)
+        except Exception as exc:  # noqa: BLE001
+            self._write(error=label, nativeDebug={"error": repr(exc)})
+        while not self.stopping.wait(1.0):
+            if self._request_quit_if_ready():
+                return
+
+    def _run(self):
+        try:
+            with open(self.path, "x", encoding="utf-8") as fh:
+                with self.lock:
+                    self.fh = fh
+                ready = False
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline and not self.stopping.is_set():
+                    if self._request_quit_if_ready():
+                        return
+                    ready = self.ctx.ui_ready.wait(0.2)
+                    if ready:
+                        break
+                if not ready:
+                    self._fail_wait("real-wkwebview-not-ready")
+                    return
+                _run_on_main(lambda: eval_js(self.ctx, self._INIT), 3.0)
+                first_sample_deadline = time.monotonic() + 10
+                while not self.stopping.is_set():
+                    if self._request_quit_if_ready():
+                        return
+                    self._drain()
+                    if (not self.received_sample.is_set()
+                            and time.monotonic() >= first_sample_deadline):
+                        self._fail_wait("heartbeat-injection-failed")
+                        return
+                    self.stopping.wait(1.0)
+        except FileExistsError:
+            # The diagnostic output is deliberately single-writer and immutable.
+            try:
+                _run_on_main(lambda: NSApp.terminate_(None))
+            except Exception:
+                pass
+        except Exception as exc:  # noqa: BLE001
+            self._write(error=repr(exc))
+        finally:
+            if not self.stopping.is_set():
+                self.stopping.set()
+            # applicationShouldTerminate_ normally performs the final atomic
+            # drain. If startup failed before AppKit could quit, close here.
+            if self.fh is not None and not getattr(self.ctx, "delegate", None):
+                self._close()
+
+    def _close(self):
+        with self.lock:
+            if self.fh is not None:
+                try:
+                    self.fh.close()
+                finally:
+                    self.fh = None
+
+    def start(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.thread = threading.Thread(target=self._run, daemon=True,
+                                       name="arca-adaptive-heartbeat")
+        self.thread.start()
+
+    def _termination_fallback(self):
+        if self.termination_started:
+            return
+        self.termination_started = True
+
+        def bounded_exit():
+            time.sleep(3.0)
+            self._close()
+            try:
+                _run_on_main(lambda: NSApp.terminate_(None))
+            except Exception:
+                pass
+
+        threading.Thread(target=bounded_exit, daemon=True,
+                         name="arca-adaptive-heartbeat-exit").start()
+
+    def stop_from_main(self):
+        """Return False until the final page batch has had a chance to flush."""
+        if self.fh is None:
+            return True
+        if not self.termination_started:
+            self.stopping.set()
+            self._drain(on_main=True, stop=True)
+            self._termination_fallback()
+        return False
 
 
 class FakeDraggingInfo(NSObject):
@@ -1207,6 +1408,13 @@ class ArcaDelegate(NSObject):
         """
         ctx = getattr(self, "ctx", None)
         if ctx is not None:
+            heartbeat = getattr(ctx, "adaptive_heartbeat", None)
+            if heartbeat is not None:
+                try:
+                    if not heartbeat.stop_from_main():
+                        return NSTerminateCancel
+                except Exception as exc:  # noqa: BLE001 - diagnostic only
+                    print(f"[arca] UI 心跳收尾失败: {exc!r}", file=sys.stderr)
             try:
                 result = ctx.manager.shutdown(timeout=8.0)
                 if not result["ok"]:
@@ -1309,6 +1517,14 @@ def run(argv):
             port_file = argv[argv.index("--port-file") + 1]
         except IndexError:
             port_file = None
+    heartbeat_file = None
+    if "--heartbeat-file" in argv:
+        try:
+            heartbeat_file = argv[argv.index("--heartbeat-file") + 1]
+        except IndexError:
+            heartbeat_file = None
+        if not heartbeat_file or not os.path.isabs(heartbeat_file) or headless:
+            raise SystemExit("--heartbeat-file 需要绝对路径，且只能用于非 headless 实例")
 
     # 单实例：共享状态（history/settings/components/journal/components 缓存）
     # 只有一个写入者。锁必须在 Settings/JobManager 初始化之前拿到。
@@ -1397,6 +1613,9 @@ def run(argv):
     make_window(ctx, url)
     appearance = settings.get("appearance") or "system"
     set_appearance(ctx, appearance)
+    if heartbeat_file:
+        ctx.adaptive_heartbeat = _AdaptiveHeartbeat(ctx, heartbeat_file)
+        ctx.adaptive_heartbeat.start()
 
     # Service probe trigger.  `open --args` never forwarded argv to us
     # (launch.log proved it), and the Services port only opens when the app is
