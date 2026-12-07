@@ -757,7 +757,9 @@ def _compress_zstd(job: Job, mgr: JobManager, opts: dict, inputs: list[str],
                            threads=int(opts.get("threads") or 0),
                            on_progress=on_progress, cancel=job.cancel)
     except zst.ZstdError as exc:
-        if str(exc) == "已取消":
+        # External cancellation terminates the child first, so zstd commonly
+        # reports SIGTERM (-15) instead of the cooperative "已取消" error.
+        if job.cancel.is_set():
             _cleanup_outputs(opts, started)
             raise RuntimeError("已取消")
         raise eng.EngineError(str(exc))

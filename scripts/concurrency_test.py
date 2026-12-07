@@ -230,6 +230,24 @@ class ConcurrencyTests(unittest.TestCase):
                 self.assertTrue(Path(response["target"]).is_file())
             self.assert_scheduler_drained()
 
+    def test_zstd_external_termination_cleans_partial_output(self):
+        def terminated_zstd(*args, **kwargs):
+            Path(args[2]).write_bytes(b"partial zstd output")
+            if not kwargs["cancel"].wait(30):
+                raise AssertionError("test cancellation boundary timed out")
+            raise jobs.zst.ZstdError("zstd 压缩失败（退出码 -15）")
+
+        with patch.object(jobs.zst, "compress", side_effect=terminated_zstd):
+            response = self.compress("zstd-cancel", "partial", format="tar.zst", level=5)
+            target = Path(response["target"])
+            self.wait(target.is_file)
+            self.request("/job/cancel", {"id": response["job"]["id"]})
+            final = self.settled([response])
+
+        self.assertEqual(final[0]["status"], "cancelled")
+        self.assertFalse(target.exists(), "cancelled zstd output remained on disk")
+        self.assert_scheduler_drained()
+
     def test_cancel_rolls_back_only_own_real_output(self):
         a = self.compress("cancel")
         b = self.compress("survive")
