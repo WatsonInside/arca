@@ -69,7 +69,7 @@ Arca 当前使用两个后台 worker，并以目标目录 bucket 限制冲突任
 | `rar` | `eng._level(level)` | 结果为 `9` |
 | `tar.zst` | `zst.resolve_level(level)` | 结果为 `19` |
 
-普通格式只接受 `eng.CREATE_FORMATS` 中除 `tar.zst` 外的已知创建格式；未知格式不进入普通格式分支。解析出现 `TypeError`、`ValueError` 或 `IndexError` 时返回 `False`，不因为无法确认而阻塞其他任务。
+普通格式只接受 `eng.CREATE_FORMATS` 中除 `tar.zst` 外的已知创建格式；未知格式不进入普通格式分支。解析出现 `TypeError`、`ValueError`、`IndexError` 或 `OverflowError` 时返回 `False`，不因为无法确认而阻塞其他任务。
 
 缺省 `level` 沿用压缩入口的默认值 `3`。空字典、未知任务种类和未标记的 `Job` 都不是重任务。
 
@@ -87,6 +87,12 @@ Arca 当前使用两个后台 worker，并以目标目录 bucket 限制冲突任
 | `tar.zst` 直接级别 6 | 轻任务 |
 | `tar.zst` 直接级别 18 | 轻任务 |
 | `tar.zst` 直接级别 19 | 重任务 |
+| 7z 等级 `float("inf")` | 轻任务 |
+| 7z 等级 `float("-inf")` | 轻任务 |
+| 7z 等级 `float("nan")` | 轻任务 |
+| `tar.zst` 等级 `float("inf")` | 轻任务 |
+| `tar.zst` 等级 `float("-inf")` | 轻任务 |
+| `tar.zst` 等级 `float("nan")` | 轻任务 |
 | 空选项、未知格式或解析异常 | 轻任务 |
 
 这里的关键是“实际最高级别”，而不是 UI 显示的第几档。zstd 第 4、5 档都映射到 19，因此两者必须同等处理。

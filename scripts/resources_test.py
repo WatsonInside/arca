@@ -152,6 +152,12 @@ class HeavyCompressionTests(unittest.TestCase):
             ({"format": 7, "level": 5}, False),
             ({"format": "tar.zst", "level": "bad"}, False),
             ({"format": "tar.zst", "level": None}, False),
+            ({"format": "7z", "level": float("inf")}, False),
+            ({"format": "7z", "level": float("-inf")}, False),
+            ({"format": "7z", "level": float("nan")}, False),
+            ({"format": "tar.zst", "level": float("inf")}, False),
+            ({"format": "tar.zst", "level": float("-inf")}, False),
+            ({"format": "tar.zst", "level": float("nan")}, False),
         ]
         for opts, expected in cases:
             with self.subTest(opts=opts):

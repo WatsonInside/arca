@@ -32,7 +32,7 @@ def is_heavy_compress(opts: dict) -> bool:
         if fmt not in eng.CREATE_FORMATS:
             return False
         return eng._level(level) == 9
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):
         return False
 
 

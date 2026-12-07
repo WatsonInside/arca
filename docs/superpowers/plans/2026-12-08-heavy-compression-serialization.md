@@ -79,6 +79,12 @@ class HeavyCompressionTests(unittest.TestCase):
             ({"format": 7, "level": 5}, False),
             ({"format": "tar.zst", "level": "bad"}, False),
             ({"format": "tar.zst", "level": None}, False),
+            ({"format": "7z", "level": float("inf")}, False),
+            ({"format": "7z", "level": float("-inf")}, False),
+            ({"format": "7z", "level": float("nan")}, False),
+            ({"format": "tar.zst", "level": float("inf")}, False),
+            ({"format": "tar.zst", "level": float("-inf")}, False),
+            ({"format": "tar.zst", "level": float("nan")}, False),
         ]
         for opts, expected in cases:
             with self.subTest(opts=opts):
@@ -141,7 +147,7 @@ def is_heavy_compress(opts: dict) -> bool:
         if fmt not in eng.CREATE_FORMATS:
             return False
         return eng._level(level) == 9
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):
         return False
 ```
 
