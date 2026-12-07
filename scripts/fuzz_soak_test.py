@@ -513,28 +513,59 @@ class SoakSession:
         subprocess.run([ZZ, "a", "-t7z", "-mx0", "-bso0", "-bsp0",
                         str(archive), "."], cwd=src, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        status, body = self.client.call("/extract", {
-            "path": str(archive), "destDir": str(work / "out"),
-            "autoFolder": True})
-        assert status == 200, body
-        job_id = body["job"]["id"]
         dest = work / "out" / "many"
-        assert wait_for(lambda: _dir_file_count(dest) >= 8, timeout=90), \
-            "取消窗口内没有写出文件"
-        status, body = self.client.call("/job/cancel", {"id": job_id})
-        assert status == 200, body
-        job = self.client.wait(job_id, timeout=120)
-        assert job["status"] == "cancelled", job
-        assert not dest.exists(), "fresh 目标取消后应整体回滚"
-        status, body = self.client.call("/jobs/retry", {"id": job_id})
-        assert status == 200, body
-        job = self.client.wait(body["job"]["id"], timeout=180)
-        assert job["status"] == "done", job
-        files = [p for p in dest.iterdir()
-                 if p.is_file() and not p.name.startswith("._")]
-        assert len(files) == len(payloads), (len(files), len(payloads))
-        for name, digest in payloads.items():
-            assert sha(dest / name) == digest, name
+
+        # 5 MiB may be fully extracted before the cancel HTTP request on a fast
+        # machine.  Hold the first real engine result at the same controlled
+        # post-process boundary used by concurrency_test: the output is real,
+        # the job is still running, and cancel/rollback cannot race completion.
+        # In-flight child termination/reaping remains covered by shutdown_test.
+        real_run = self.engine.run
+        engine_returned = threading.Event()
+        release_engine = threading.Event()
+        calls = 0
+
+        def controlled_run(*args, **kwargs):
+            nonlocal calls
+            result = real_run(*args, **kwargs)
+            calls += 1
+            if calls == 1:
+                engine_returned.set()
+                if not release_engine.wait(30):
+                    raise RuntimeError("controlled cancel boundary timed out")
+            return result
+
+        with mock.patch.object(self.engine, "run", side_effect=controlled_run):
+            try:
+                status, body = self.client.call("/extract", {
+                    "path": str(archive), "destDir": str(work / "out"),
+                    "autoFolder": True})
+                assert status == 200, body
+                job_id = body["job"]["id"]
+                assert wait_for(engine_returned.is_set, timeout=90), \
+                    "真实引擎没有到达受控取消边界"
+                _, current = self.client.call("/jobs")
+                before = next(job for job in current["jobs"] if job["id"] == job_id)
+                assert before["status"] == "running", before
+                assert _dir_file_count(dest) >= 8, "取消窗口内没有写出文件"
+                status, body = self.client.call("/job/cancel", {"id": job_id})
+                assert status == 200, body
+                assert body.get("ok") is True, body
+                release_engine.set()
+                job = self.client.wait(job_id, timeout=120)
+                assert job["status"] == "cancelled", job
+                assert not dest.exists(), "fresh 目标取消后应整体回滚"
+                status, body = self.client.call("/jobs/retry", {"id": job_id})
+                assert status == 200, body
+                job = self.client.wait(body["job"]["id"], timeout=180)
+                assert job["status"] == "done", job
+                files = [p for p in dest.iterdir()
+                         if p.is_file() and not p.name.startswith("._")]
+                assert len(files) == len(payloads), (len(files), len(payloads))
+                for name, digest in payloads.items():
+                    assert sha(dest / name) == digest, name
+            finally:
+                release_engine.set()
         return {"cancel": 1, "retry": 1, "cancel_retry_files": len(payloads)}
 
     def _scenario_bad_archives(self, work):
@@ -575,9 +606,15 @@ class SoakSession:
         job = self.client.wait(body["job"]["id"], timeout=120)
         assert job["status"] in ("done", "error", "cancelled"), job
         for escaped in (work / "escape.txt", work / "escape2.txt",
-                        Path("/escape.txt")):
+                        work / "abs-escape.txt", Path("/abs-escape.txt")):
             assert not escaped.exists(), escaped
-        assert (dest / "normal.txt").is_file()
+        if job["status"] == "error":
+            # T04a：7zz 路径预检拒绝整个危险归档，正常条目也不能写入。
+            assert "不安全路径" in job.get("error", ""), job
+            assert list(dest.rglob("*")) == []
+        else:
+            # 兼容未来改成“跳过恶意条目、继续解压正常条目”的安全策略。
+            assert (dest / "normal.txt").is_file()
         return {"bad_archive_extract": len(variants) + 1}
 
     def _scenario_wrong_password(self, work):
