@@ -232,6 +232,8 @@ self._cv.notify_all()
 4. 排队重任务取消不占用资格。
 5. 运行中的重任务取消后，第二个重任务能够启动。
 6. 全部任务终结后 `_heavy_active is False` 且 `_busy` 为空。
+7. 两个不同 bucket 的 `tar.zst` 第 4 档与第 5 档任务不得重叠。`tar.zst` 不经过 `engine.run`，而是直接调用 `zst.compress()`；必须为 `jobs.zst.compress` 单独建立受控边界，不能用 `engine.run` 的边界代替。该测试用于锁定两个 zstd 最高档位在调度层同样串行，而不只验证判定函数返回值。
+8. 队列内部状态断言直接在 `_cv` 临界区内读取 `ctx.manager._heavy_active` 和 `_busy`，与现有测试直接读取 `_busy` 的方式一致；不得为了方便断言而把 `heavy` 加入 `Job.to_dict()` 或公共 API。
 
 为让现有 `compress()` helper 接受格式覆盖，先构造默认 body，再执行 `body.update(extra)`，避免重复传递 `format` 关键字。
 
@@ -267,5 +269,5 @@ self._cv.notify_all()
 - 资格覆盖完整任务，包含覆盖提交和 PAR2 阶段。
 - 排队取消不占资格，运行取消及异常经现有 `finally` 释放。
 - shutdown 和 retry 不新增第二套状态路径。
-- 测试矩阵包含串行、轻任务跳过、轻任务并行、取消、收尾和既有回归。
+- 测试矩阵包含 7z 与 zstd 的调度层串行、轻任务跳过、轻任务并行、取消、收尾和既有回归；内部状态断言不扩张公共 API。
 - 未把预期响应改善写成已经验证的性能结论。
