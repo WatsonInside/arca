@@ -802,16 +802,17 @@ def run(port_file):
         h.wait_js("document.querySelectorAll('#c-list .file-row').length === 0")
 
         # ---- 2c. T02: fresh/merge extract cancel copy, through real Chrome.
-        # Two level-19 compress holders occupy both workers, so the extract
-        # jobs stay queued deterministically and their cancel/retry hints can
-        # be read from the real page without racing a fast extraction.
+        # Two ordinary-level compress holders occupy both workers, so the
+        # extract jobs stay queued deterministically and their cancel/retry
+        # hints can be read without racing a fast extraction. Maximum-level
+        # jobs are intentionally serialized and cannot provide this fixture.
         holders = []
         for index in (1, 2):
             hold_dir = dirs["H_dir"] / f"hold{index}"
             hold_dir.mkdir()
             holder_request = dict(call_a["request"])
             holder_request["destDir"] = str(hold_dir)
-            holder_request["level"] = 19
+            holder_request["level"] = 4
             holder_request["name"] = "hold"
             status, body = h.api("/compress", holder_request)
             check(f"holder 压缩任务 {index} 已提交",

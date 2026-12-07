@@ -3,9 +3,10 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 
-def _release_series(kind):
+def _release_series(kind, current_version=None):
     from arca import engine, updates
-    current = updates.parse_version(engine.Engine().version)
+    current = (updates.parse_version(current_version) if current_version is not None
+               else updates.parse_version(engine.Engine().version))
     if current == (0, 0):
         raise ValueError("bundled engine version is unavailable")
     major, minor = current
@@ -28,9 +29,9 @@ def history_text(kind, series=None):
 
 
 @contextmanager
-def upstream(kind):
+def upstream(kind, current_version=None):
     from arca import updates
-    series = _release_series(kind)
+    series = _release_series(kind, current_version)
     latest = series[1][-1]
     history = history_text(kind, series).encode()
     page = (f'Download 7-Zip {latest} (2026-10-22) '

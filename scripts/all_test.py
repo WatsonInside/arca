@@ -469,6 +469,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="arca-all-test-home-", dir=BUILD) as home:
         print(f"[env] HOME={home} ARCA_BUILD_DIR={BUILD}", flush=True)
         env = dict(os.environ, HOME=home, PYTHONDONTWRITEBYTECODE="1")
+        # A caller's ARCA_HOME would override the per-run HOME and leak state
+        # between otherwise isolated suites (and into the caller's directory).
+        env.pop("ARCA_HOME", None)
         runner = Runner(env, prefix)
         for suite in selected:
             if suite.get("headless"):

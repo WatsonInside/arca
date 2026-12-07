@@ -182,7 +182,9 @@ def main():
     from arca import updates
     from contextlib import nullcontext
     from update_fixtures import upstream
-    with upstream(args.fixture) if args.fixture else nullcontext():
+    # Build expectations from the same bundled version as the headless server,
+    # not from a potentially newer engine in the source/release directory.
+    with upstream(args.fixture, CURRENT) if args.fixture else nullcontext():
         history = updates.fetch_history()
     expected = sorted((v for v in history
                        if updates.parse_version(CURRENT) < updates.parse_version(v)

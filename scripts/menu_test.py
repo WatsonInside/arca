@@ -929,40 +929,63 @@ def _run(profile, state):
                   tag: (b.querySelector('.ext') || {}).textContent || '',
                   focusable: b.tabIndex >= 0, selectedBefore: sel.dataset.id};
         })()""")
-        check("RAR 呈现为「需配置」而非纯禁用",
-              bool(rar_state) and rar_state["aria"] == "true"
-              and not rar_state["disabled"] and rar_state["tag"] == "需配置",
-              str(rar_state))
-        ui.js("""(() => { const b = document.querySelector('#c-format button[data-id="rar"]');
-          b.focus(); return 'ok'; })()""")
-        time.sleep(0.25)
-        rar_hint = ui.js("document.querySelector('#c-format-hint').textContent")
-        check("聚焦 RAR 显示它自己的说明", "WinRAR" in (rar_hint or ""), (rar_hint or "")[:32])
-        ui.js("document.querySelector('#c-format button[data-id=\\'rar\\']').click()")
-        time.sleep(1.1)
-        landed = ui.js("""(() => {
-          const sheet = document.querySelector('.sheet');
-          if (!sheet) return null;
-          const fold = sheet.querySelector('details.sheet-fold');
-          const row = sheet.querySelector('#set-rar')?.closest('.sheet-row');
-          const r = row ? row.getBoundingClientRect() : null;
-          return {open: !!fold && fold.open,
-                  visible: !!r && r.height > 0 && r.top > 0 && r.bottom < innerHeight,
-                  target: !!(row && row.classList.contains('is-target')),
-                  focused: document.activeElement.id};
-        })()""")
-        check("点击 RAR 落到 WinRAR 设置行",
-              bool(landed) and landed["open"] and landed["visible"] and landed["target"],
-              str(landed))
-        check("跳转把焦点交给 WinRAR 按钮",
-              (landed or {}).get("focused") == "set-rar", str((landed or {}).get("focused")))
-        ui.js("document.querySelector('.sheet [data-close]').click()")
-        time.sleep(0.5)
-        check("跳转后设置可正常关闭", ui.js("!document.querySelector('.sheet')"))
-        check("点击 RAR 未改变当前格式",
-              ui.js("""document.querySelector('#c-format [aria-checked="true"]').dataset.id""")
-              == (rar_state or {}).get("selectedBefore"),
-              str(ui.js("""document.querySelector('#c-format [aria-checked="true"]').dataset.id""")))
+        rar_unavailable = bool(rar_state) and rar_state["aria"] == "true"
+        if rar_unavailable:
+            check("RAR 呈现为「需配置」而非纯禁用",
+                  not rar_state["disabled"] and rar_state["tag"] == "需配置",
+                  str(rar_state))
+            ui.js("""(() => { const b = document.querySelector('#c-format button[data-id="rar"]');
+              b.focus(); return 'ok'; })()""")
+            time.sleep(0.25)
+            rar_hint = ui.js("document.querySelector('#c-format-hint').textContent")
+            check("聚焦 RAR 显示它自己的说明", "WinRAR" in (rar_hint or ""), (rar_hint or "")[:32])
+            ui.js("""document.querySelector('#c-format button[data-id="rar"]').click()""")
+            time.sleep(1.1)
+            landed = ui.js("""(() => {
+              const sheet = document.querySelector('.sheet');
+              if (!sheet) return null;
+              const fold = sheet.querySelector('details.sheet-fold');
+              const row = sheet.querySelector('#set-rar')?.closest('.sheet-row');
+              const r = row ? row.getBoundingClientRect() : null;
+              return {open: !!fold && fold.open,
+                      visible: !!r && r.height > 0 && r.top > 0 && r.bottom < innerHeight,
+                      target: !!(row && row.classList.contains('is-target')),
+                      focused: document.activeElement.id};
+            })()""")
+            check("点击 RAR 落到 WinRAR 设置行",
+                  bool(landed) and landed["open"] and landed["visible"] and landed["target"],
+                  str(landed))
+            check("跳转把焦点交给 WinRAR 按钮",
+                  (landed or {}).get("focused") == "set-rar", str((landed or {}).get("focused")))
+            ui.js("document.querySelector('.sheet [data-close]').click()")
+            time.sleep(0.5)
+            check("跳转后设置可正常关闭", ui.js("!document.querySelector('.sheet')"))
+            check("点击 RAR 未改变当前格式",
+                  ui.js("""document.querySelector('#c-format [aria-checked="true"]').dataset.id""")
+                  == rar_state.get("selectedBefore"),
+                  str(ui.js("""document.querySelector('#c-format [aria-checked="true"]').dataset.id""")))
+        else:
+            # A licensed WinRAR installation is a valid test environment too:
+            # exercise the configured path instead of failing the unconfigured
+            # fixture and leaving a settings sheet half-open.
+            check("已配置 RAR 可直接选择",
+                  bool(rar_state) and not rar_state["disabled"]
+                  and rar_state["aria"] is None and rar_state["tag"] == "",
+                  str(rar_state))
+            ui.js("""(() => { const b = document.querySelector('#c-format button[data-id="rar"]');
+              b.focus(); return 'ok'; })()""")
+            time.sleep(0.25)
+            rar_hint = ui.js("document.querySelector('#c-format-hint').textContent")
+            check("已配置 RAR 显示格式说明",
+                  "适合大文件" in (rar_hint or "") and "需配置" not in rar_hint,
+                  (rar_hint or "")[:32])
+            ui.js("""document.querySelector('#c-format button[data-id="rar"]').click()""")
+            time.sleep(0.5)
+            check("已配置 RAR 点击后成为当前格式",
+                  ui.js("""document.querySelector('#c-format [aria-checked="true"]').dataset.id""") == "rar")
+            check("已配置 RAR 不跳转设置", ui.js("!document.querySelector('.sheet')"))
+            ui.js(f"""document.querySelector('#c-format button[data-id="{rar_state['selectedBefore']}"]').click()""")
+            time.sleep(0.25)
 
         ui.js("document.querySelector('#c-par2-single').click()")
         ui.js("document.querySelector('#c-par2').click()")
