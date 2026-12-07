@@ -100,6 +100,15 @@ def level_for(pos) -> int:
     return LEVELS[min(len(LEVELS) - 1, max(0, pos))]
 
 
+def resolve_level(level) -> int:
+    return level_for(level) if level <= 5 else max(1, min(19, int(level)))
+
+
+def build_compress_cmd(binary: str, level: int, threads: int) -> list[str]:
+    resolved = resolve_level(level)
+    return [binary, "-q", "-%d" % resolved, "--check", "-T%d" % threads]
+
+
 def is_zstd(path: str) -> bool:
     return os.path.basename(path).lower().endswith((".zst", ".tzst"))
 
@@ -229,12 +238,11 @@ def compress(paths: list[str], base: str, out_path: str, level: int = 3,
         pct = min(99.0, written[0] * 100.0 / total) if total else 0.0
         on_progress(pct, "", last[2] or 0.0)
 
-    level = level_for(level) if level <= 5 else max(1, min(19, int(level)))
     # No --stream-size: it has to match the byte count *exactly*, and a tar
     # stream is never exactly the sum of its members (headers, padding).  The
     # unpacked size is recovered from the tar index instead, which the
     # inspector already walked before the job started.
-    cmd = [binary, "-q", "-%d" % level, "--check", "-T%d" % (threads or 0)]
+    cmd = build_compress_cmd(binary, level, threads)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
     with open(out_path, "wb") as out:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out,

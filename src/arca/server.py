@@ -728,6 +728,9 @@ class Handler(BaseHTTPRequestHandler):
             if free < reserve:
                 return self._err("磁盘剩余空间不足：还需要约 %s，可用 %s"
                                  % (util.human_size(need), util.human_size(free)))
+        threads = int(body.get("threads") or 0)
+        if threads < 0:
+            return self._err("线程数不能为负数")
         opts = {
             "inputs": inputs,
             "output": target,
@@ -739,7 +742,7 @@ class Handler(BaseHTTPRequestHandler):
             "encryptNames": bool(body.get("encryptNames", True)),
             "excludeMeta": bool(body.get("excludeMeta", True)),
             "solid": bool(body.get("solid", True)),
-            "threads": int(body.get("threads") or 0),
+            "threads": threads,
             "par2Percent": max(0, min(50, par2_percent)),
             "par2Single": bool(body.get("par2Single")) and par2_percent > 0,
         }

@@ -12,6 +12,7 @@ from . import archtxn
 from . import engine as eng
 from . import par2 as par2_mod
 from . import procs
+from . import resources
 from . import util
 from . import keyring
 from . import zipfix
@@ -631,7 +632,13 @@ def _interrupted_note(mode: str) -> str:
 
 
 def make_compress_task(mgr: JobManager, opts: dict):
+    requested_opts = opts
+
     def task(job: Job):
+        resolution = resources.resolve_threads(requested_opts.get("threads", 0))
+        opts = dict(requested_opts)
+        opts["threads"] = resolution["resolvedThreads"]
+        job.update(result={**job.result, **resolution})
         inputs = [p for p in opts["inputs"] if os.path.exists(p)]
         if not inputs:
             raise eng.EngineError("没有可压缩的文件")
@@ -751,7 +758,7 @@ def _finish_compress(job: Job, mgr: JobManager, opts: dict, total: int,
     """Record the archive, then add recovery data when the user asked for it."""
     size = sum(os.path.getsize(f) for f in files)
     job.update(outputs=files, destPath=os.path.dirname(entry),
-               result={
+               result={**job.result,
                    "archive": entry, "parts": len(files), "size": size,
                    "sizeText": util.human_size(size), "total": total,
                    "ratio": round(total / size, 2) if size else 0,
