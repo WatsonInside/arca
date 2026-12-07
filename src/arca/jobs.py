@@ -19,12 +19,29 @@ from . import zipfix
 from . import zst
 
 
+def is_heavy_compress(opts: dict) -> bool:
+    """Only a positively identified maximum engine level is heavy."""
+    try:
+        fmt = opts.get("format") or ""
+        if not isinstance(fmt, str):
+            return False
+        fmt = fmt.lower()
+        level = opts.get("level", 3)
+        if fmt == "tar.zst":
+            return zst.resolve_level(level) == 19
+        if fmt not in eng.CREATE_FORMATS:
+            return False
+        return eng._level(level) == 9
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
 class Job:
     __slots__ = ("id", "kind", "title", "subtitle", "status", "percent", "phase",
                  "item", "speed", "eta", "total", "done", "outputs", "error",
                  "created", "started", "finished", "cancel", "result", "log",
                  "srcPath", "destPath", "format", "sizeText", "inputs", "bucket",
-                 "planned", "mode", "request", "_lock", "_task", "_secrets")
+                 "planned", "mode", "request", "_lock", "_task", "_secrets", "heavy")
 
     def __init__(self, kind: str, title: str, **extra):
         self.id = uuid.uuid4().hex[:12]
@@ -68,6 +85,7 @@ class Job:
         self.inputs = list(extra.get("inputs") or [])
         self._lock = threading.RLock()
         self._secrets = tuple(p for p in extra.get("secrets", ()) if p)
+        self.heavy = bool(extra.get("heavy", False))
 
     def to_dict(self):
         with self._lock:

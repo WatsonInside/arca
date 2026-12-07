@@ -134,6 +134,58 @@ class CompressionCommandTests(unittest.TestCase):
             manager.submit.assert_not_called()
 
 
+class HeavyCompressionTests(unittest.TestCase):
+    def test_only_actual_maximum_engine_levels_are_heavy(self):
+        cases = [
+            ({"format": "7z", "level": 5}, True),
+            ({"format": "7z", "level": 4}, False),
+            ({"format": "zip", "level": 5}, True),
+            ({"format": "rar", "level": 5}, True),
+            ({"format": "tar.zst", "level": 4}, True),
+            ({"format": "tar.zst", "level": 5}, True),
+            ({"format": "tar.zst", "level": 3}, False),
+            ({"format": "tar.zst", "level": 6}, False),
+            ({"format": "tar.zst", "level": 18}, False),
+            ({"format": "tar.zst", "level": 19}, True),
+            ({}, False),
+            ({"format": "unknown", "level": 5}, False),
+            ({"format": 7, "level": 5}, False),
+            ({"format": "tar.zst", "level": "bad"}, False),
+            ({"format": "tar.zst", "level": None}, False),
+        ]
+        for opts, expected in cases:
+            with self.subTest(opts=opts):
+                self.assertEqual(jobs.is_heavy_compress(opts), expected)
+
+    def test_job_heavy_is_internal_and_defaults_false(self):
+        plain = jobs.Job("compress", "plain")
+        heavy = jobs.Job("compress", "heavy", heavy=True)
+        self.assertFalse(plain.heavy)
+        self.assertTrue(heavy.heavy)
+        self.assertNotIn("heavy", plain.to_dict())
+        self.assertNotIn("heavy", heavy.to_dict())
+
+    def test_server_marks_normalized_compression_job_heavy(self):
+        with tempfile.TemporaryDirectory(prefix="arca-heavy-server-") as tmp:
+            source = Path(tmp) / "input.txt"
+            source.write_text("fixture", encoding="utf-8")
+            manager = Mock(_cv=server.threading.Condition(), _targets={})
+            handler = object.__new__(server.Handler)
+            handler.ctx = SimpleNamespace(
+                engine=SimpleNamespace(rar=True, zstd=True, par2=True,
+                                       resolve=lambda path: path, parts=lambda path: []),
+                manager=manager)
+            handler._err = lambda message: {"ok": False, "error": message}
+            handler._json = lambda payload: payload
+            result = handler._compress({
+                "inputs": [str(source)], "format": "7z", "destDir": tmp,
+                "name": "heavy", "level": 5})
+            self.assertTrue(result["ok"])
+            job = manager.submit.call_args.args[0]
+            self.assertTrue(job.heavy)
+            self.assertNotIn("heavy", result["job"])
+
+
 class CompressionResultTests(unittest.TestCase):
     def test_finish_compress_preserves_resolution_and_does_not_persist_it(self):
         with tempfile.TemporaryDirectory(prefix="arca-result-") as tmp:

@@ -762,6 +762,7 @@ class Handler(BaseHTTPRequestHandler):
             job = jobs_mod.Job("compress", label, subtitle=_join_inputs(inputs),
                                destPath=dest_dir, format=fmt.upper(), inputs=inputs,
                                planned=target, secrets=[pw],
+                               heavy=jobs_mod.is_heavy_compress(opts),
                                request=jobs_mod.safe_request("compress", body))
             if overwrite:
                 # T06：旧集合不在这里删除。新档先写隐藏 staging，回读校验
