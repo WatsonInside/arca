@@ -1094,8 +1094,12 @@ function jobActions(job) {
     actions.push(`<button class="icon-btn" data-cancel="${job.id}" title="${esc(hint)}" aria-label="${esc(hint)}">${icon('i-stop')}</button>`);
   }
   if (job.status === 'error' || job.status === 'cancelled') {
-    const hint = retryHint(job);
-    actions.push(`<button class="btn ghost" data-retry="${job.id}" title="${esc(hint)}" aria-label="${esc(hint)}">重试</button>`);
+    // retryPrefill 只支持压缩/解压；其他及未知类型不显示无法兑现的入口，
+    // 移除按钮照常保留。
+    if (job.kind === 'compress' || job.kind === 'extract') {
+      const hint = retryHint(job);
+      actions.push(`<button class="btn ghost" data-retry="${job.id}" title="${esc(hint)}" aria-label="${esc(hint)}">重试</button>`);
+    }
   }
   if (job.status === 'done') {
     actions.push(`<button class="icon-btn" data-reveal="${esc(job.outputs[0] || job.destPath || '')}" title="在 Finder 中显示" aria-label="在 Finder 中显示">${icon('i-reveal')}</button>`);
@@ -1214,6 +1218,10 @@ async function retryPrefill(id) {
     c.par2Pct = Number(req.par2Percent) || 5;
     c.par2Single = !!req.par2Single;
     c.dest = req.destDir || '';
+    // The restored destination is the original task's own choice, not an
+    // automatic default: without this, syncAutoDraftFields() below would
+    // overwrite it with the source directory whenever destTouched is false.
+    c.destTouched = !!req.destDir;
     c.name = req.name || '';
     c.touchedName = !!req.name;
     c.pw = '';
@@ -2329,7 +2337,7 @@ async function openSettings(focus) {
     <div class="sheet" role="dialog" aria-modal="true" aria-label="设置">
       <div class="sheet-head">
         <h2>设置</h2><span class="spacer"></span>
-        <button class="icon-btn" data-close>${icon('i-x')}</button>
+        <button class="icon-btn" data-close aria-label="关闭设置" title="关闭设置">${icon('i-x')}</button>
       </div>
       <div class="sheet-body">
       <div class="sheet-section">

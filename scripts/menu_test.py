@@ -1097,6 +1097,19 @@ def _run(profile, state):
         ui.js("document.querySelector('#btn-settings').click()")
         time.sleep(0.6)
         check("设置面板打开", ui.js("!!document.querySelector('.sheet')"))
+        # UI-A11Y-001: the sheet-head “×” is icon-only, so its accessible name
+        # has to come from aria-label/title; without one, assistive technology
+        # only sees an unnamed AXButton.
+        close_btn = ui.js("""(() => {
+          const b = document.querySelector('.sheet-head [data-close]');
+          if (!b) return null;
+          return {aria: b.getAttribute('aria-label'), title: b.title,
+                  iconOnly: !b.textContent.trim()};
+        })()""")
+        check("设置关闭按钮有可访问名称「关闭设置」",
+              bool(close_btn) and close_btn["aria"] == "关闭设置"
+              and close_btn["title"] == "关闭设置",
+              str(close_btn))
         check("Finder 服务区存在", ui.js("!!document.querySelector('#set-finder')"))
         check("快捷键设置按钮存在",
               ui.js("(document.querySelector('#set-svc-prefs')||{}).textContent") == "打开快捷键设置")

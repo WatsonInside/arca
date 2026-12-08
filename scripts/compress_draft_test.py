@@ -19,6 +19,10 @@ Covered regressions:
   * "再次压缩这些文件" is a fresh draft without an unrelated E draft;
   * two Finder inbox requests stay independent;
   * edits made while a /api/compress response is delayed are not wiped.
+  * UI-RETRY-001: retrying a cancelled job whose destination differs from the
+    source directory keeps the original destination (asserted before submit);
+  * UI-RETRY-002: failed 校验/PAR2 and unknown job kinds show no retry entry,
+    while cancelled compress/extract jobs keep theirs.
 """
 from __future__ import annotations
 
@@ -326,7 +330,8 @@ def build_fixtures(root: Path):
     dirs = {}
     for name in ("A_dir", "B_dir", "C_dir", "C2_dir", "D_dir", "E_dir",
                  "F_dir", "G_dir", "H_dir", "I_dir", "Old_dir", "New_dir",
-                 "OldDest_dir", "NewDest_dir", "OldPre_dir", "NewPre_dir"):
+                 "OldDest_dir", "NewDest_dir", "OldPre_dir", "NewPre_dir",
+                 "RetryDest_dir"):
         path = root / name
         path.mkdir(parents=True)
         dirs[name] = path
@@ -996,6 +1001,234 @@ def run(port_file):
 
         for kind in ("fresh", "merge"):
             running_cancel(kind)
+
+        # ---- 13. UI-RETRY-001: retry must keep the ORIGINAL destination dir.
+        # Source dir (A_dir) and destination dir (RetryDest_dir) are different on
+        # purpose: the old fixture put both in A_dir, so a regression that fell
+        # back to the source directory could not be told apart from a correct
+        # prefill.  The destination is asserted BEFORE “开始压缩” is clicked, so
+        # an unfixed build never writes a product into the source directory.
+        h.navigate("compress")
+        h.click("#c-clear")
+        h.wait_js("document.querySelectorAll('#c-list .file-row').length === 0")
+        h.drop([files["A"]])
+        h.wait_js("document.querySelectorAll('#c-list .file-row').length === 1")
+        h.click('#c-format button[data-id="7z"]')
+        h.js("""(() => {
+          const el = document.querySelector('#c-level');
+          el.value = String(%d);
+          el.dispatchEvent(new Event('input', {bubbles: true}));
+          return el.value;
+        })()""" % ZSTD_LEVEL)
+        h.choose_dest(dirs["RetryDest_dir"])
+        call_x, job_x = h.start()
+        check("重试场景：请求 destDir 是独立输出目录",
+              call_x["request"]["destDir"] == str(dirs["RetryDest_dir"])
+              and call_x["request"]["inputs"] == [str(files["A"])],
+              str(call_x["request"]))
+        deadline = time.monotonic() + 45
+        running_x = None
+        while time.monotonic() < deadline:
+            running_x = h.job(job_x)
+            if (running_x and running_x["status"] == "running"
+                    and running_x["percent"] > 0):
+                break
+            time.sleep(0.05)
+        check("重试场景：任务真实运行后才取消",
+              running_x and running_x["status"] == "running"
+              and running_x["percent"] > 0,
+              f"status={running_x and running_x['status']} "
+              f"pct={running_x and running_x['percent']}")
+        h.navigate("queue")
+        h.wait_js(f"!!document.querySelector('[data-cancel=\"{job_x}\"]')")
+        h.click(f'[data-cancel="{job_x}"]')
+        cancelled_x = h.wait_job(job_x)
+        check("重试场景：任务进入 cancelled",
+              cancelled_x["status"] == "cancelled", cancelled_x["status"])
+        original_x = h.job(job_x)
+        # For a compress job destPath is the destination directory itself.
+        original_dest_dir = original_x["destPath"]
+
+        h.wait_js(f"!!document.querySelector('[data-retry=\"{job_x}\"]')")
+        before_retry_x = set(h.js("window.__queueIds()") or [])
+        pre_base_x = h.js("window.__preflightCalls.length")
+        h.js(f"""(() => {{
+          document.querySelector('[data-retry="{job_x}"]').click();
+          return true;
+        }})()""")
+        h.wait_js("(document.querySelector('#toasts')?.textContent || '')"
+                  ".includes('已按上次参数预填')")
+        h.wait_js(f"window.__preflightCalls.length > {pre_base_x}"
+                  f" && window.__preflightCalls[{pre_base_x}].status !== null",
+                  timeout=20)
+        time.sleep(0.6)
+        after_retry_x = set(h.js("window.__queueIds()") or [])
+        check("重试场景：预填不自动新增任务",
+              after_retry_x == before_retry_x,
+              str(sorted(after_retry_x - before_retry_x)))
+        prefill_call = h.js(f"window.__preflightCalls[{pre_base_x}]")
+        prefill_dest = (prefill_call or {}).get("request", {}).get("destDir")
+        draft_x = h.draft()
+        prefill_format = h.js("""(() => {
+          const b = document.querySelector('#c-format [aria-checked="true"]');
+          return b ? b.dataset.id : null;
+        })()""")
+        prefill_level = h.js("document.querySelector('#c-level').value")
+        dest_preserved = (prefill_dest == original_dest_dir
+                          == str(dirs["RetryDest_dir"]))
+        check("重试预填保留原任务输出目录（提交前）",
+              dest_preserved,
+              f"prefill={prefill_dest} original={original_dest_dir}")
+        check("重试预填的界面目录不是源文件目录",
+              draft_x["dest"].endswith(dirs["RetryDest_dir"].name)
+              and dirs["A_dir"].name not in draft_x["dest"],
+              draft_x["dest"])
+        check("重试预填保留原输入、格式和级别",
+              [r["name"] for r in draft_x["rows"]] == ["first.bin"]
+              and prefill_format == call_x["request"]["format"] == "7z"
+              and prefill_level == str(ZSTD_LEVEL)
+              and call_x["request"]["level"] == ZSTD_LEVEL,
+              f"rows={[r['name'] for r in draft_x['rows']]} "
+              f"format={prefill_format} level={prefill_level}")
+
+        if dest_preserved:
+            # Only a correct prefill may be submitted; otherwise the archive
+            # would land in the source directory.
+            h.js("document.querySelector('#c-start').click()")
+            new_x = None
+            extra_x = []
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                extra_x = [jid for jid in (h.js("window.__queueIds()") or [])
+                           if jid not in before_retry_x]
+                if extra_x:
+                    new_x = extra_x[0]
+                    break
+                time.sleep(0.05)
+            check("重试场景：确认后只新增一个任务",
+                  new_x is not None and len(extra_x) == 1, str(extra_x))
+            if new_x is not None:
+                retried_x = h.wait_job(new_x)
+                check("重试任务仍使用原输出目录",
+                      retried_x["status"] == "done"
+                      and retried_x["destPath"] == original_x["destPath"]
+                      and retried_x["inputs"] == original_x["inputs"],
+                      f"status={retried_x['status']} dest={retried_x['destPath']}")
+                check("重试产物真实落在原输出目录",
+                      bool(retried_x["outputs"])
+                      and Path(retried_x["outputs"][0]).is_file()
+                      and Path(retried_x["outputs"][0]).parent == dirs["RetryDest_dir"],
+                      str(retried_x["outputs"]))
+        else:
+            print("  skip  预填目录错误：未点击「开始压缩」，避免把产物写入源目录",
+                  flush=True)
+        h.navigate("compress")
+        h.click("#c-clear")
+        h.wait_js("document.querySelectorAll('#c-list .file-row').length === 0")
+
+        # ---- 14. UI-RETRY-001 compat: a request without destDir still falls
+        # back to the automatic source directory after a retry prefill.
+        status_nd, body_nd = h.api("/compress", {
+            "inputs": [str(files["A"])], "name": "no-dest", "format": "7z",
+            "level": 5})
+        check("无 destDir 的任务已受理",
+              status_nd == 200 and (body_nd.get("job") or {}).get("id"),
+              f"{status_nd} {body_nd}")
+        job_nd = body_nd["job"]["id"]
+        h.api("/job/cancel", {"id": job_nd})
+        cancelled_nd = h.wait_job(job_nd)
+        check("无 destDir 的任务进入 cancelled",
+              cancelled_nd["status"] == "cancelled", cancelled_nd["status"])
+        h.navigate("queue")
+        h.wait_js(f"!!document.querySelector('[data-retry=\"{job_nd}\"]')")
+        pre_base_nd = h.js("window.__preflightCalls.length")
+        h.js(f"""(() => {{
+          document.querySelector('[data-retry="{job_nd}"]').click();
+          return true;
+        }})()""")
+        h.wait_js("(document.querySelector('#toasts')?.textContent || '')"
+                  ".includes('已按上次参数预填')")
+        h.wait_js(f"window.__preflightCalls.length > {pre_base_nd}"
+                  f" && window.__preflightCalls[{pre_base_nd}].status !== null",
+                  timeout=20)
+        nd_call = h.js(f"window.__preflightCalls[{pre_base_nd}]")
+        nd_dest = (nd_call or {}).get("request", {}).get("destDir")
+        check("原任务无输出目录时重试仍使用默认源目录",
+              nd_dest == str(dirs["A_dir"]), str(nd_dest))
+        h.navigate("compress")
+        h.click("#c-clear")
+        h.wait_js("document.querySelectorAll('#c-list .file-row').length === 0")
+
+        # ---- 15. UI-RETRY-002: a failed 校验 job must not offer a retry entry
+        # it cannot honour; the remove action has to stay.
+        invalid = root / "invalid-archive.zip"
+        invalid.write_bytes(b"this is deliberately not a zip archive\n" * 64)
+        status_t, body_t = h.api("/test", {"path": str(invalid)})
+        check("无效 ZIP 的校验任务已受理",
+              status_t == 200 and (body_t.get("job") or {}).get("id"),
+              f"{status_t} {body_t}")
+        job_t = body_t["job"]["id"]
+        failed_t = h.wait_job(job_t)
+        check("校验任务真实失败（error）",
+              failed_t["status"] == "error" and failed_t["kind"] == "test",
+              f"status={failed_t['status']} kind={failed_t['kind']}")
+        h.navigate("queue")
+        h.wait_js(f"!!document.querySelector('[data-job=\"{job_t}\"]')", timeout=30)
+        card_t = h.js(f"window.__jobCard({json.dumps(job_t)})")
+        check("失败校验任务不显示重试入口",
+              bool(card_t) and not card_t["retry"], str(card_t))
+        check("失败校验任务仍可移除",
+              bool(card_t) and card_t["remove"], str(card_t))
+        card_x = h.js(f"window.__jobCard({json.dumps(job_x)})")
+        check("已取消压缩任务仍保留重试入口（未误伤支持重试的任务）",
+              bool(card_x) and card_x["retry"], str(card_x))
+
+        # PAR2 jobs share the same queue but retryPrefill only implements
+        # compress/extract.  A malformed index gives a deterministic real error.
+        invalid_par2 = root / "invalid-recovery.zip"
+        shutil.copyfile(files["zip_fresh"], invalid_par2)
+        Path(str(invalid_par2) + ".par2").write_bytes(b"not a PAR2 recovery index\n")
+        status_p, body_p = h.api("/par2/verify", {"path": str(invalid_par2)})
+        check("损坏 PAR2 的校验任务已受理",
+              status_p == 200 and (body_p.get("job") or {}).get("id"),
+              f"{status_p} {body_p}")
+        job_p = body_p["job"]["id"]
+        failed_p = h.wait_job(job_p)
+        check("PAR2 任务真实失败（error / kind=par2）",
+              failed_p["status"] == "error" and failed_p["kind"] == "par2",
+              f"status={failed_p['status']} kind={failed_p['kind']}")
+        h.navigate("queue")
+        h.wait_js(f"!!document.querySelector('[data-job=\"{job_p}\"]')", timeout=30)
+        card_p = h.js(f"window.__jobCard({json.dumps(job_p)})")
+        check("失败 PAR2 任务不显示重试入口",
+              bool(card_p) and not card_p["retry"], str(card_p))
+        check("失败 PAR2 任务仍可移除",
+              bool(card_p) and card_p["remove"], str(card_p))
+
+        # Unknown kinds cannot be submitted through the API.  Evaluate the exact
+        # action functions served by this instance, without reimplementing their
+        # condition, to cover missing/malformed kind and both terminal statuses.
+        with h.opener.open(
+                f"http://127.0.0.1:{h.port}/app.js?t={h.token}", timeout=20) as response:
+            served_js = response.read().decode("utf-8")
+        helpers = served_js[served_js.index("const esc ="):served_js.index("const UNITS")]
+        actions = served_js[served_js.index("function retryHint"):
+                            served_js.index("function makeJobEl")]
+        matrix = h.js(helpers + "\n" + actions + """\n(() => {
+          const kinds = ['test', 'par2', 'compress', 'extract', 'TEST', '', undefined];
+          const out = [];
+          for (const status of ['error', 'cancelled']) for (const kind of kinds) {
+            const html = jobActions({id: 'matrix', kind, status, outputs: [],
+              destPath: '', srcPath: '', result: {}});
+            out.push({kind: kind === undefined ? '<undefined>' : kind || '<empty>',
+              status, retry: html.some(x => x.includes('data-retry'))});
+          }
+          return out;
+        })()""")
+        wrong = [row for row in matrix
+                 if row["retry"] != (row["kind"] in ("compress", "extract"))]
+        check("重试动作矩阵仅压缩/解压可重试，PAR2 和未知 kind 均隐藏",
+              not wrong, str(wrong or matrix))
         return not check.failed
     finally:
         try:
