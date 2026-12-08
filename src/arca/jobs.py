@@ -1166,6 +1166,20 @@ def _par2_reason(log: str) -> str:
     return ""
 
 
+# 文件系统 mtime 粒度容差（秒）。
+#
+# ExFAT 把 mtime 截断到 10ms 边界（实测：.85 / .23 / .61 …），FAT 为 2s，
+# HFS+ 为 1s；APFS / NTFS / ext4 保留亚秒。截断会让「本任务刚写出的产物」
+# 的 mtime 落在任务开始时刻之前，被下面的守卫误判为既有文件而跳过清理——
+# 实测 ExFAT 上取消后产物残留在盘，APFS 不会。
+#
+# 保护既有文件并不依赖这个守卫：非覆盖写路径由 server._unique_target 保证
+# 输出路径在提交时不存在；覆盖写路径由 archtxn.abort 只清 staging、不动旧
+# 集合。跨实例/外部写入的归属本就不在契约保证范围内
+# （docs/CANCEL-ROLLBACK.md §2）。
+_MTIME_GRANULARITY_TOLERANCE = 2.0
+
+
 def _cleanup_outputs(opts, after_ts: float | None = None):
     """Remove half-written volumes after a cancelled job."""
     txn = opts.get("_txn")
@@ -1182,7 +1196,8 @@ def _cleanup_outputs(opts, after_ts: float | None = None):
             if not (f == entry or re.search(r"\.\d{3}$", f)):
                 continue
             try:
-                if after_ts and os.path.getmtime(f) < after_ts:
+                # 容差覆盖粗粒度 mtime，避免把本任务自己的产物当成既有文件。
+                if after_ts and os.path.getmtime(f) < after_ts - _MTIME_GRANULARITY_TOLERANCE:
                     continue
                 os.remove(f)
             except OSError:
