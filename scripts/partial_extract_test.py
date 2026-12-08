@@ -565,7 +565,7 @@ class PartialExtractHttpTests(unittest.TestCase):
             def resolve(self, path):
                 return path
 
-            def precheck_extract(self, path, password=""):
+            def precheck_extract(self, path, password="", saved=False):
                 # T04a: fake engine accepts any archive; the path/link contract
                 # itself is covered by scripts/extract_safety_test.py.
                 return None

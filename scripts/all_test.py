@@ -43,6 +43,7 @@ SUITES = [
     {"name": "compress-scan", "kind": "passed_failed", "script": "compress_scan_test", "deps": ["engine"], "min": 8},
     {"name": "inspect-cache", "kind": "unittest", "script": "inspect_cache_test", "deps": [], "min": 10},
     {"name": "zip-inspect", "kind": "unittest", "script": "zip_inspect_test", "deps": [], "min": 15},
+    {"name": "index-snapshot", "kind": "unittest", "script": "index_snapshot_test", "deps": ["engine"], "min": 16},
     {"name": "benchmark", "kind": "unittest", "script": "benchmark_test", "deps": [], "min": 8},
     {"name": "resources", "kind": "unittest", "script": "resources_test", "deps": ["engine"], "min": 7},
     {"name": "hotspot-profile", "kind": "unittest", "script": "hotspot_profile_test", "deps": [], "min": 3},

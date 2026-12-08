@@ -781,10 +781,23 @@ def _compress_zstd(job: Job, mgr: JobManager, opts: dict, inputs: list[str],
                        "files": seen["files"]})
 
 
+def _drop_index(mgr: JobManager, path: str) -> None:
+    """Invalidate T5 snapshots for a path that was just written."""
+    invalidate = getattr(mgr.engine, "invalidate_index", None)
+    if invalidate is None:
+        return
+    try:
+        invalidate(path)
+    except OSError:
+        pass
+
+
 def _finish_compress(job: Job, mgr: JobManager, opts: dict, total: int,
                      files: list[str], entry: str, warning: str,
                      skip_par2: bool = False):
     """Record the archive, then add recovery data when the user asked for it."""
+    # T5：归档刚落盘，任何指向这个路径的旧快照都不能再被读到。
+    _drop_index(mgr, entry)
     size = sum(os.path.getsize(f) for f in files)
     job.update(outputs=files, destPath=os.path.dirname(entry),
                result={**job.result,
@@ -919,7 +932,8 @@ def make_extract_task(mgr: JobManager, opts: dict):
         def run_engine():
             # T04a: 路径/链接预检放在任务开始（而不是路由），重试路径同样生效；
             # 失败时 guarded() 按 T00 回滚（fresh 删本次目录，merge 只清新增）。
-            mgr.engine.precheck_extract(entry, opts.get("password") or "")
+            mgr.engine.precheck_extract(entry, opts.get("password") or "",
+                                        saved=bool(opts.get("_pwSaved")))
             cmd = mgr.engine.build_extract_cmd({**opts, "archive": entry})
             total = int(opts.get("totalBytes") or 0)
             before_files = len(before[0]) if before else 0

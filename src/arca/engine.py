@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 
+from . import indexsnap
 from . import procs
 from . import util
 from . import updates
@@ -169,6 +170,8 @@ class Engine:
         self.par2, self.par2_source = par2.find_binary()
         self.par2_version = par2.version_of(self.par2)
         self.lock = threading.Lock()
+        # T5：一次列举、多次复用。快照只活在本进程内存里。
+        self.snapshots = indexsnap.SnapshotStore()
 
     def refresh_helpers(self):
         """Re-resolve zstd/par2 after a component install."""
@@ -338,19 +341,97 @@ class Engine:
         found = sorted(glob.glob(glob.escape(base) + ".[0-9][0-9][0-9]"))
         return found
 
-    def inspect(self, raw_path: str, password: str = "") -> dict:
+    # --------------------------------------------------------- index snapshot
+    def invalidate_index(self, path: str) -> None:
+        """Drop every snapshot of this archive (T5 失效条件：写入该路径之后）。"""
+        self.snapshots.invalidate(path)
+
+    def _slt_listing(self, entry: str, password: str = ""):
+        """One ``7zz l -slt`` pass, parsed.  T5: the only place that spawns the
+        lister, so every consumer can be served from one immutable snapshot.
+
+        Returns ``(out, meta, entries, raw, needs_password, name_encoding,
+        attrs_ok)``.  ``raw`` always keeps 7-Zip's own ``Attributes``; when the
+        names had to come from ``zipfix`` instead, ``entries`` is the decoded
+        display listing and ``attrs_ok`` is False -- such a listing can never
+        stand in for the link precheck, so it is never published as a snapshot.
+        """
+        cmd = [self.zz, "l", "-slt", entry]
+        if password:
+            cmd.insert(1, "-p" + password)
+        out = self._run_sync(cmd, timeout=120)
+        meta, entries = _parse_slt(out)
+        if len(entries) > MAX_LIST_ENTRIES:
+            raise EngineError(
+                f"归档条目数超过上限（{MAX_LIST_ENTRIES:,}），暂不支持")
+        needs_password = bool(re.search(
+            r"(Wrong password|Enter password|encrypted archive)", out, re.I))
+        ftype = (meta.get("Type") or "").strip()
+        # 7-Zip's macOS build cannot map the OEM code page used by Windows ZIPs,
+        # so every high byte lands in the private-use area (U+EFD6 …).  Detect it
+        # and re-read the names from the central directory instead.
+        garbled = any(0xE000 <= ord(ch) <= 0xF8FF
+                      for e in entries[:400] for ch in e["path"])
+        raw = entries
+        name_encoding = "utf-8"
+        attrs_ok = True
+        if garbled and ftype.lower() in ("zip", "zipx"):
+            plan = zipfix.plan(entry)
+            if plan:
+                entries = plan["entries"]
+                name_encoding = plan["encoding"]
+                attrs_ok = False
+        return out, meta, entries, raw, needs_password, name_encoding, attrs_ok
+
+    def _index_listing(self, entry: str, password: str = "", saved: bool = False,
+                       strict: bool = True) -> dict:
+        """Full listing with attributes: reuse the snapshot, else list once and
+        publish it.
+
+        ``strict`` decides whether an unreadable listing is an error:
+        ``list_entries`` needs the distinction (empty archive vs. cannot read),
+        ``precheck_extract`` does not -- a wrong password is reported by the real
+        run(), never treated here as a safety conclusion.
+        """
+        ctx = indexsnap.context_key(password, saved)
+        snap = self.snapshots.get(entry, ctx)
+        if snap is not None:
+            return snap.listing
+        before = indexsnap.identity(entry)
+        out, meta, entries, raw, needs_password, name_encoding, attrs_ok = \
+            self._slt_listing(entry, password)
+        if strict and not meta and not entries and not needs_password:
+            raise EngineError(_hint(out) or "无法读取该压缩包")
+        listing = {"meta": meta, "entries": entries, "raw": raw,
+                   "needsPassword": needs_password, "nameEncoding": name_encoding}
+        if attrs_ok and (meta or entries) and before is not None:
+            after = indexsnap.identity(entry)
+            # 列举期间归档变了：本次照常返回，但**不发布**（决策记录 §2）。
+            if after is not None and after == before:
+                self.snapshots.put(entry, ctx, after, listing)
+        return listing
+
+    def inspect(self, raw_path: str, password: str = "", saved: bool = False) -> dict:
         entry = self.resolve(raw_path)
         if not os.path.exists(entry):
             raise EngineError("文件不存在：" + raw_path)
         if zst.is_zstd(entry):
             return self._inspect_zstd(entry, raw_path)
+        # T5：同一密码上下文里已经列举过就直接复用，不再跑 7zz。
+        snap = self.snapshots.get(entry, indexsnap.context_key(password, saved))
+        if snap is not None:
+            listing = snap.listing
+            return self._inspect_result(entry, raw_path, listing["meta"],
+                                        listing["entries"], listing["needsPassword"],
+                                        password, listing["nameEncoding"])
         if not password and not self.parts(entry):
             result = self._inspect_zip(entry, raw_path)
             if result is not None:
                 return result
-        return self._inspect_7zz(entry, raw_path, password)
+        return self._inspect_7zz(entry, raw_path, password, saved=saved)
 
-    def list_entries(self, raw_path: str, password: str = "") -> list[dict]:
+    def list_entries(self, raw_path: str, password: str = "",
+                     saved: bool = False) -> list[dict]:
         """Every entry of the archive, without the 800-row UI cap.
 
         Partial extraction must reject names that are not real archive entries
@@ -363,15 +444,13 @@ class Engine:
             raise EngineError("文件不存在：" + raw_path)
         if zst.is_zstd(entry):
             return zst.listing(entry)["entries"]
-        if not password and not self.parts(entry):
-            result = self._inspect_zip(entry, raw_path, full=True)
-            if result is not None:
-                return result["entries"]
-        result = self._inspect_7zz(entry, raw_path, password, full=True)
-        return result.get("entries") or []
+        listing = self._index_listing(entry, password, saved)
+        return [{k: v for k, v in e.items() if k != "attributes"}
+                for e in listing["entries"]]
 
     # ------------------------------------------------------- extract precheck
-    def precheck_extract(self, raw_path: str, password: str = "") -> None:
+    def precheck_extract(self, raw_path: str, password: str = "",
+                         saved: bool = False) -> None:
         """7-Zip / RAR 解压前的路径与链接预检（T04a）。
 
         7zz 不在沙箱里运行，wrapper 只能先拒绝「明确危险」的归档（绝对路径、
@@ -387,15 +466,9 @@ class Engine:
         # 统一用 7zz 的完整列表：zipfile 快速路径不保留 Unix 模式，看不到
         # 符号链接条目；7zz 的 -slt 输出两种容器都能覆盖。加密归档交给真正
         # 的 run() 去报密码错误，这里不把「读不到列表」当成安全结论。
-        cmd = [self.zz, "l", "-slt", entry]
-        if password:
-            cmd.insert(1, "-p" + password)
-        out = self._run_sync(cmd, timeout=120)
-        _meta, entries = _parse_slt(out)
-        if len(entries) > MAX_LIST_ENTRIES:
-            raise EngineError(
-                f"归档条目数超过上限（{MAX_LIST_ENTRIES:,}），暂不支持")
-        self._reject_unsafe_entries(entries)
+        # T5：复用快照里的 raw 条目（带 Attributes），不再自己列举一遍。
+        listing = self._index_listing(entry, password, saved, strict=False)
+        self._reject_unsafe_entries(listing["raw"])
 
     @staticmethod
     def _reject_unsafe_entries(entries: list[dict]) -> None:
@@ -482,22 +555,14 @@ class Engine:
             return None
 
     def _inspect_7zz(self, entry: str, raw_path: str, password: str = "",
-                     full: bool = False) -> dict:
+                     full: bool = False, saved: bool = False) -> dict:
         # No `-ba`: bare mode also hides the archive header block, which is the
         # only thing a *valid empty* archive prints.  Entry blocks are still
         # parsed the same way, and the header gives us Type/Solid/Method that
         # the bare listing never carried.
-        cmd = [self.zz, "l", "-slt", entry]
-        if password:
-            cmd.insert(1, "-p" + password)
-        out = self._run_sync(cmd, timeout=120)
-        meta, entries = _parse_slt(out)
-        if len(entries) > MAX_LIST_ENTRIES:
-            raise EngineError(
-                f"归档条目数超过上限（{MAX_LIST_ENTRIES:,}），暂不支持")
-
-        needs_password = bool(re.search(r"(Wrong password|Enter password|encrypted archive)",
-                                        out, re.I))
+        before = indexsnap.identity(entry)
+        out, meta, entries, raw, needs_password, name_encoding, attrs_ok = \
+            self._slt_listing(entry, password)
         if not meta and not entries:
             if needs_password:
                 return {
@@ -513,33 +578,31 @@ class Engine:
                 }
             raise EngineError(_hint(out) or "无法读取该压缩包")
 
-        ftype = (meta.get("Type") or "").strip()
-        # 7-Zip's macOS build cannot map the OEM code page used by Windows ZIPs,
-        # so every high byte lands in the private-use area (U+EFD6 …).  Detect it
-        # and re-read the names from the central directory instead.
-        garbled = any(0xE000 <= ord(ch) <= 0xF8FF
-                      for e in entries[:400] for ch in e["path"])
-        name_encoding = "utf-8"
-        if garbled and (ftype or "").lower() in ("zip", "zipx"):
-            plan = zipfix.plan(entry)
-            if plan:
-                entries = plan["entries"]
-                name_encoding = plan["encoding"]
+        if attrs_ok and before is not None:
+            after = indexsnap.identity(entry)
+            # T5：列举前后身份一致才发布；期间被改写就只服务本次请求。
+            if after is not None and after == before:
+                self.snapshots.put(entry, indexsnap.context_key(password, saved),
+                                   after, {"meta": meta, "entries": entries,
+                                           "raw": raw,
+                                           "needsPassword": needs_password,
+                                           "nameEncoding": name_encoding})
         return self._inspect_result(entry, raw_path, meta, entries, needs_password,
                                     password, name_encoding, full=full)
 
     def _inspect_result(self, entry, raw_path, meta, entries, needs_password,
                         password, name_encoding, full: bool = False):
         # T04a: attributes are only used by precheck_extract(); keep them out of
-        # the payload so fast/slow listing shapes stay comparable.
-        entries = [{k: v for k, v in e.items() if k != "attributes"}
-                   for e in entries]
-        ftype = (meta.get("Type") or "").strip()
-        label = _type_label(ftype, entry)
-        parts = self.parts(entry)
+        # the payload so fast/slow listing shapes stay comparable.  T5: totals
+        # come from the untouched listing, so only the rows actually sent get
+        # copied -- a 200k snapshot must not be re-copied in full per inspect.
         total_u = sum(e["size"] for e in entries if not e["isDir"])
         files = sum(1 for e in entries if not e["isDir"])
         dirs = sum(1 for e in entries if e["isDir"])
+        encrypted = any(e["encrypted"] for e in entries)
+        ftype = (meta.get("Type") or "").strip()
+        label = _type_label(ftype, entry)
+        parts = self.parts(entry)
         physical = int(meta.get("Physical Size") or 0) or os.path.getsize(entry)
         if parts:
             physical = sum(os.path.getsize(p) for p in parts)
@@ -552,7 +615,7 @@ class Engine:
             "type": ftype.lower(),
             "label": label,
             "needsPassword": needs_password,
-            "encrypted": any(e["encrypted"] for e in entries),
+            "encrypted": encrypted,
             "headerEncrypted": header_enc,
             "solid": (meta.get("Solid") or "-") == "+",
             "method": (meta.get("Method") or "").strip(),
@@ -564,7 +627,8 @@ class Engine:
             "parts": [os.path.basename(p) for p in parts],
             "isSplit": bool(parts) or ftype.lower() == "split",
             "nameEncoding": name_encoding,
-            "entries": entries if full else entries[:800],
+            "entries": [{k: v for k, v in e.items() if k != "attributes"}
+                        for e in (entries if full else entries[:800])],
             "entriesTruncated": 0 if full else max(0, len(entries) - 800),
             "error": None,
         }

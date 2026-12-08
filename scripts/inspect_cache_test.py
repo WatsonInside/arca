@@ -114,8 +114,8 @@ class InspectCacheTests(unittest.TestCase):
         self.assertNotIn(str(self.root / "0.zip"), cache)
 
     def test_change_during_inspect_not_bound_to_new_stat(self):
-        def changing(path, password):
-            info = self.real_inspect(path, password)
+        def changing(path, password, saved=False):
+            info = self.real_inspect(path, password, saved=saved)
             self.write_zip(8000)
             return info
         self.engine.inspect.side_effect = changing
@@ -127,7 +127,7 @@ class InspectCacheTests(unittest.TestCase):
     def test_miss_without_frontend_info(self):
         self.body.pop("info")
         self.assertEqual(self.extract()["totalBytes"], 100)
-        self.engine.inspect.assert_called_once_with(str(self.path), "")
+        self.engine.inspect.assert_called_once_with(str(self.path), "", saved=False)
 
     def test_fresh_size_drives_space_rejection(self):
         self.inspect()
@@ -143,7 +143,7 @@ class InspectCacheTests(unittest.TestCase):
         self.handler.ctx.inspect_cache[str(self.path)]["needsPassword"] = True
         self.body["password"] = "secret"
         self.extract()
-        self.engine.inspect.assert_called_with(str(self.path), "secret")
+        self.engine.inspect.assert_called_with(str(self.path), "secret", saved=False)
 
     def test_resolved_split_entry_used_for_stat_and_cache(self):
         alias = self.root / "archive.z01"

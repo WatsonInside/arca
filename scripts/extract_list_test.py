@@ -137,6 +137,41 @@ class ExtractListTests(unittest.TestCase):
         self.assertIn("另有 5 条未返回（后端列表上限）", result["hint"])
         print("REAL HTTP/DOM: 805 ZIP entries => returned 800, backend omitted 5 separately reported before/after expansion; no promise to show 805")
 
+    def test_truncated_archive_still_supports_partial_selection(self):
+        # T5：后端 800 条上限不再关闭部分选择能力；完整层级由可恢复预检
+        # 按需物化（/api/entries），表格本身仍只显示后端返回的那 800 条。
+        info = self.load("805.zip", "file-0000")
+        self.assertEqual(info["entriesTruncated"], 5)
+        before = self.ui.js("""(() => ({
+          toolsHidden: document.querySelector('#x-sel-tools').classList.contains('hidden'),
+          count: document.querySelector('#x-sel-count').textContent,
+          rows: document.querySelectorAll('#x-table tr[data-entry]').length,
+        }))()""")
+        self.assertFalse(before["toolsHidden"], "截断归档必须保留部分选择能力")
+        self.assertEqual(before["count"], "整包解压")
+        self.assertEqual(before["rows"], 200)
+
+        self.ui.js("""(() => {
+          const box = document.querySelector('#x-table tr[data-entry="file-0000.txt"] .row-sel');
+          box.checked = false;
+          box.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;
+        })()""")
+        deadline = time.monotonic() + 30
+        count = ""
+        while time.monotonic() < deadline:
+            count = self.ui.js("document.querySelector('#x-sel-count').textContent")
+            if count.startswith("已选 804 项"):
+                break
+            time.sleep(.1)
+        self.assertTrue(count.startswith("已选 804 项"),
+                        f"物化全量后应精确下发 804 项，实际：{count}")
+
+        after = self.snapshot()
+        self.assertEqual(len(after["paths"]), 200, "物化不得改变已渲染的行数")
+        self.assertIn("另有 5 条未返回（后端列表上限）", after["hint"])
+        print("REAL HTTP/DOM: 805 ZIP => selection stays available past the 800 cap, /api/entries materialized the full listing once, payload exact at 804 entries, table unchanged")
+
     def test_empty_hides_old_button(self):
         self.load("800.zip", "dir-0059")
         self.expand()

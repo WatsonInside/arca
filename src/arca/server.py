@@ -318,6 +318,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._ui_ready(body)
             if path == "/api/inspect":
                 return self._inspect(body)
+            if path == "/api/entries":
+                return self._entries(body)
             if path == "/api/compress":
                 return self._compress(body)
             if path == "/api/extract":
@@ -600,12 +602,54 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(res.get("error") or "无法修改默认打开方式")
         return self._json(res)
 
+    def _invalidate_index(self, path):
+        """T5：写这个路径之前（或显式刷新时）丢掉它的快照。"""
+        invalidate = getattr(self.ctx.engine, "invalidate_index", None)
+        if invalidate is None:
+            return
+        try:
+            invalidate(path)
+        except OSError:
+            pass
+
+    def _entries(self, body):
+        """全量条目（T5）。
+
+        前端物化、/api/extract 的选择裁剪与字节统计、任务内预检共用同一份
+        不可变快照：同一密码上下文里已经列举过就不再跑 7zz。
+        """
+        path = (body.get("path") or "").strip()
+        if not path:
+            return self._err("缺少文件路径")
+        entry = self.ctx.engine.resolve(path)
+        if not os.path.exists(entry):
+            return self._err("文件不存在")
+        password, saved = self._password(body, entry)
+        try:
+            entries = self.ctx.engine.list_entries(entry, password, saved=saved)
+        except eng.EngineError as exc:
+            return self._err(str(exc))
+        # 几十万行时 redact() 的整树递归太贵：只对名字做同样的替换，再直接序列化。
+        secrets = [s for s in getattr(self, "_secrets", ()) if s]
+        if secrets:
+            for item in entries:
+                name = item.get("path")
+                if isinstance(name, str):
+                    for secret in secrets:
+                        name = name.replace(secret, "[REDACTED]")
+                    item["path"] = name
+        payload = json.dumps({"ok": True, "entries": entries,
+                              "savedPasswordUsed": saved},
+                             ensure_ascii=False).encode("utf-8")
+        return self._send(200, payload)
+
     def _inspect(self, body):
         path = (body.get("path") or "").strip()
         if not path:
             return self._err("缺少文件路径")
         password, saved = self._password(body, self.ctx.engine.resolve(path))
-        info = self._inspect_archive(path, password)
+        info = self._inspect_archive(path, password, saved=saved,
+                                     refresh=bool(body.get("refresh")))
         info["savedPasswordUsed"] = saved
         # Recovery records live next to the archive, so the UI cannot guess them:
         # a single stat of the directory is cheaper than a separate request.
@@ -620,15 +664,18 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return None
 
-    def _inspect_archive(self, path, password):
+    def _inspect_archive(self, path, password, saved=False, refresh=False):
         with self.ctx.inspect_lock:
-            return self._inspect_archive_locked(path, password)
+            return self._inspect_archive_locked(path, password, saved, refresh)
 
-    def _inspect_archive_locked(self, path, password):
+    def _inspect_archive_locked(self, path, password, saved=False, refresh=False):
         entry = self.ctx.engine.resolve(path)
         before = self._archive_stat(entry)
         self.ctx.inspect_cache.pop(entry, None)
-        info = self.ctx.engine.inspect(path, password)
+        if refresh:
+            # T5 失效条件：显式刷新必须丢掉旧快照，否则等于把上次列举再发一遍。
+            self._invalidate_index(entry)
+        info = self.ctx.engine.inspect(path, password, saved=saved)
         if before is not None and info["path"] == entry and before == self._archive_stat(entry):
             self.ctx.inspect_cache[entry] = {
                 "uncompressed": info["uncompressed"], "size": info["size"],
@@ -772,6 +819,8 @@ class Handler(BaseHTTPRequestHandler):
                                     par2_single=opts["par2Single"])
                 opts["output"] = txn.staging
                 opts["_txn"] = txn
+            # T5：覆盖写会改掉这个路径，旧快照必须先失效。
+            self._invalidate_index(target)
             task = jobs_mod.make_compress_task(self.ctx.manager, opts)
             def prepared(job):
                 task(job)
@@ -809,12 +858,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.ctx.inspect_cache[entry] = cached
                 info = cached
             else:
-                info = self._inspect_archive_locked(entry, password)
+                info = self._inspect_archive_locked(entry, password, saved=saved)
         if partial:
             if (info.get("type") or "").lower() in ("zst", "tar.zst") or info.get("single"):
                 return self._err("该格式不支持只解压选中项：zstd 是单流格式，只能整包解压")
             try:
-                full = self.ctx.engine.list_entries(entry, password)
+                full = self.ctx.engine.list_entries(entry, password, saved=saved)
             except eng.EngineError as exc:
                 return self._err(str(exc))
             if not full:
@@ -867,6 +916,9 @@ class Handler(BaseHTTPRequestHandler):
                 "archive": entry,
                 "dest": dest,
                 "password": password,
+                # 任务内预检要读到同一密码上下文的快照；密码来源（自带/钥匙串）
+                # 是上下文的一部分，只在服务端知道。
+                "_pwSaved": saved,
                 "overwrite": body.get("overwrite") or self.ctx.settings.get("overwrite"),
                 "format": info.get("type") or "",
                 "totalBytes": total,

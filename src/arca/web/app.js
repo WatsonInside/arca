@@ -699,8 +699,9 @@ function partialSupported(info) {
   if (!info) return false;
   const type = String(info.type || '').toLowerCase();
   if (type === 'zst' || type === 'tar.zst' || info.single) return false;
-  // 800 条上限原本直接关闭能力；拿到全量列举后不再受该上限约束。
-  if (info.entriesTruncated && !state.x.complete) return false;
+  // T5：/api/entries 已就位，后端 800 条上限不再关闭能力 —— 需要完整层级时由
+  // 可恢复预检按需物化一次；超上限（L>5 或 目录数×条目数）时拒绝该操作并提示，
+  // 而不是静默退化成整包解压。
   return (info.entries || []).length > 0 || state.x.complete;
 }
 
@@ -939,9 +940,9 @@ function requiredLevels(c) {
 }
 
 /**
- * 物化通道契约（T5 的退化替身，尚未实现）：
+ * 物化通道：
  *   POST /api/entries { path, password } -> { ok, entries: [...], savedPasswordUsed }
- * 阶段一每次调用都重新列举整个归档；T5 落地后替换为按层/快照返回。
+ * 服务端从 T5 快照返回；同一密码上下文里已经列举过就不再跑 7zz。
  */
 async function ensureLoaded() {
   const x = state.x;

@@ -387,8 +387,8 @@ def low_disk_probe(work):
             "error": None}
     fake_engine = SimpleNamespace(
         resolve=lambda p: p,
-        inspect=lambda path, password="": info,
-        list_entries=lambda path, password="": [],
+        inspect=lambda path, password="", saved=False: info,
+        list_entries=lambda path, password="", saved=False: [],
         parts=lambda p: [])
     handler = object.__new__(srv.Handler)
     handler.ctx = SimpleNamespace(

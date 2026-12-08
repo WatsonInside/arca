@@ -38,6 +38,10 @@ class ZipInspectTests(unittest.TestCase):
     def compare(self, path, fast=True, password=""):
         entry = str(path)
         expected = self.engine._inspect_7zz(entry, entry, password)
+        # T5: the reference listing above just published a snapshot, which
+        # inspect() would otherwise reuse and never exercise the route under
+        # test.  Drop it so each case still measures what it claims to.
+        self.engine.snapshots.invalidate_all()
         if fast:
             with patch.object(self.engine, "_run_sync", side_effect=AssertionError("7zz invoked")), \
                     patch.object(subprocess, "Popen", side_effect=AssertionError("subprocess invoked")):
@@ -123,10 +127,18 @@ class ZipInspectTests(unittest.TestCase):
                                       inspect_lock=server.threading.RLock())
         handler._json = lambda payload: payload
         handler._err = lambda error: {"error": error}
+        # T5：第一次走完整列举，第二次必须命中快照、一次 7zz 都不再跑。
+        self.engine.snapshots.invalidate_all()
         with patch.object(self.engine, "_inspect_7zz", wraps=self.engine._inspect_7zz) as slow:
-            response = handler._inspect({"path": str(path), "password": "Ascii42!"})
+            first = handler._inspect({"path": str(path), "password": "Ascii42!"})
+            second = handler._inspect({"path": str(path), "password": "Ascii42!"})
         slow.assert_called_once()
-        self.assertEqual(response["info"]["counts"]["files"], 1)
+        self.assertEqual(first["info"]["counts"]["files"], 1)
+        self.assertEqual(second, first)
+        # 另一密码上下文不得读到这份快照。
+        with patch.object(self.engine, "_inspect_7zz", wraps=self.engine._inspect_7zz) as other:
+            handler._inspect({"path": str(path), "password": "other-context"})
+        other.assert_called_once()
 
 
     # ------------------------------------------------- T04c hard caps
