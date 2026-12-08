@@ -152,7 +152,13 @@ const state = {
   },
   x: { path: '', info: null, pw: '', remember: false, dest: '', autoFolder: true,
        overwrite: 'rename', loading: false, error: '', expanded: false,
-       sel: new Set(), selAll: false, selTouched: false, selSupported: false },
+       // 意图层：唯一真相来源。旧字段 sel / selAll / selTouched 已被取代。
+       clearedAll: false, roots: new Set(), exceptions: new Set(),
+       intentRev: 0, opSeq: 0,
+       // 逻辑数据层：loaded 可超过 800 条，与渲染行数分离（冻结稿 §2.2）
+       loaded: new Map(), complete: false, childIndex: new Map(), rootList: [],
+       dirCount: 0, maxDepth: 0,
+       selSupported: false, busy: false, busyMsg: '' },
   jobStatus: {},
   pollTimer: 0,
   update: null,        // last engine-update check
@@ -693,106 +699,365 @@ function partialSupported(info) {
   if (!info) return false;
   const type = String(info.type || '').toLowerCase();
   if (type === 'zst' || type === 'tar.zst' || info.single) return false;
-  if (info.entriesTruncated) return false;
-  return (info.entries || []).length > 0;
+  // 800 条上限原本直接关闭能力；拿到全量列举后不再受该上限约束。
+  if (info.entriesTruncated && !state.x.complete) return false;
+  return (info.entries || []).length > 0 || state.x.complete;
 }
 
-function entryMap() {
-  const map = new Map();
-  ((state.x.info && state.x.info.entries) || []).forEach((e) => {
-    map.set(normEntry(e.path), e);
-  });
-  return map;
+/* ============================ 意图层（冻结稿 §1.1） ============================
+   三个字段是唯一真相来源，INV-R / split / 全局复位全部只操作它们。
+   谓词只读意图层，不遍历 map —— 这正是消除 O(目录数 × map) 的关键。 */
+
+function coveredByRoot(c, n) {
+  for (const r of c.roots) if (n === r || n.startsWith(r + '/')) return true;
+  return false;
+}
+function coveredByExclusion(c, n) {
+  for (const e of c.exceptions) if (n === e || n.startsWith(e + '/')) return true;
+  return false;
+}
+/** 节点是否被选中：清空态下需被 root 覆盖；排除优先于包含。 */
+function isSelectedIn(c, n) {
+  return (c.clearedAll ? coveredByRoot(c, n) : true) && !coveredByExclusion(c, n);
+}
+function exceptionWithinIn(c, d) {
+  for (const e of c.exceptions) if (e.startsWith(d + '/')) return true;
+  return false;
+}
+function hasSelectedWithinIn(c, d) {
+  if (isSelectedIn(c, d)) return true;
+  for (const r of c.roots) if (r.startsWith(d + '/')) return true;
+  return false;
+}
+/** 该目录能否作为整棵子树的名字下发。 */
+function canEmitWholeIn(c, d) {
+  return isSelectedIn(c, d) && !exceptionWithinIn(c, d);
 }
 
-/** All entry paths under a directory entry (excluding the directory itself). */
-function descendantsOf(dir, map) {
-  const prefix = dir + '/';
+function cloneIntent(c) {
+  return { clearedAll: c.clearedAll, roots: new Set(c.roots), exceptions: new Set(c.exceptions) };
+}
+/** 排除根只保留最上层。 */
+function normalizeExceptions(c) {
+  const out = new Set();
+  for (const e of [...c.exceptions].sort((a, b) => a.length - b.length)) {
+    let covered = false;
+    for (const o of out) if (e.startsWith(o + '/')) { covered = true; break; }
+    if (!covered) out.add(e);
+  }
+  c.exceptions = out;
+}
+/** root 丢弃被祖先 root 覆盖者。 */
+function normalizeRoots(c) {
+  const out = new Set();
+  for (const r of [...c.roots].sort((a, b) => a.length - b.length)) {
+    let covered = false;
+    for (const o of out) if (r.startsWith(o + '/')) { covered = true; break; }
+    if (!covered) out.add(r);
+  }
+  c.roots = out;
+}
+/** INV-R：不存在 root 严格位于某个 exclusion 之下。 */
+function enforceInvR(c) {
+  for (const r of [...c.roots]) {
+    if (!c.exceptions.has(r) && coveredByExclusion(c, r)) c.roots.delete(r);
+  }
+}
+/** 覆盖 n 的排除根（归一化后至多一个），没有则 null。 */
+function coveringExclusion(c, n) {
+  let best = null;
+  for (const e of c.exceptions) {
+    if (n === e || n.startsWith(e + '/')) {
+      if (best === null || e.length < best.length) best = e;
+    }
+  }
+  return best;
+}
+
+/* 冻结稿 §2.1 上限表（p95 口径，已向下取整到 10 万） */
+const DEPTH_CAP = { 1: 20000000, 2: 13200000, 3: 11500000, 4: 10300000, 5: 9800000 };
+/* 冻结稿 §2.2：L>5 拒绝该操作，不得套用未经验证的 L=5 系数 */
+const MAX_SUPPORTED_DEPTH = 5;
+
+/* ------------------------------ 逻辑数据层 ------------------------------ */
+function isDirPath(p) {
+  const e = state.x.loaded.get(p);
+  if (e) return !!e.isDir;
+  return state.x.childIndex.has(p);          // 隐式目录（ZIP 无显式目录条目）
+}
+function directChildrenOf(d) {
+  return state.x.childIndex.get(d) || null;  // null = 该层未知
+}
+function rootChildren() {
+  return state.x.rootList;
+}
+/** 冻结稿 §2.2：每次完整列表返回后用当时实际值检查上限。 */
+function capCheck() {
+  const x = state.x;
+  const L = x.maxDepth;
+  if (L > MAX_SUPPORTED_DEPTH) return { ok: false, reason: 'L>5' };
+  if (x.dirCount === 0) return { ok: true };
+  const cap = DEPTH_CAP[L] || DEPTH_CAP[5];
+  const product = x.dirCount * x.loaded.size;
+  if (product > cap) return { ok: false, reason: 'product', product, cap, dirs: x.dirCount, size: x.loaded.size, L };
+  return { ok: true };
+}
+
+function ingestEntries(entries, full) {
+  const x = state.x;
+  const loaded = new Map();
+  const childIndex = new Map();
+  const rootList = [];
+  const dirs = new Set();
+  for (const e of entries) {
+    const p = normEntry(e.path);
+    loaded.set(p, e);
+    if (e.isDir) dirs.add(p);
+    const i = p.lastIndexOf('/');
+    if (i < 0) rootList.push(p);
+    else {
+      const parent = p.slice(0, i);
+      if (!childIndex.has(parent)) childIndex.set(parent, []);
+      childIndex.get(parent).push(p);
+      dirs.add(parent);
+    }
+  }
+  let maxDepth = 0;
+  for (const p of loaded.keys()) {
+    const d = p.split('/').length - 1;
+    if (d > maxDepth) maxDepth = d;
+  }
+  x.loaded = loaded;
+  x.childIndex = childIndex;
+  x.rootList = rootList;
+  x.dirCount = dirs.size;
+  x.maxDepth = maxDepth;
+  x.complete = !!full;
+}
+
+/* ------------------------------ 模拟与预检 ------------------------------ */
+function splitIn(c, e, n) {
+  const kids = directChildrenOf(e);
+  if (!kids) throw new Error('内部不变式违例：split 需要完整子层 ' + e);
+  const pathChild = kids.find((k) => n === k || n.startsWith(k + '/'));
+  if (!pathChild) throw new Error('内部不变式违例：split 找不到 pathChild ' + n);
+  c.exceptions.delete(e);
+  for (const k of kids) if (k !== pathChild) c.exceptions.add(k);
+  normalizeExceptions(c);
+  if (pathChild === n) {
+    if (c.clearedAll && !coveredByRoot(c, n)) c.roots.add(n);
+    normalizeRoots(c);
+    return c;
+  }
+  return splitIn(c, pathChild, n);
+}
+
+/** 纯函数：在候选意图上模拟一次操作，不触碰真实意图层。 */
+function simulate(op, base) {
+  const c = cloneIntent(base);
+  if (op.type === 'selectAll') { c.clearedAll = false; c.roots = new Set(); c.exceptions = new Set(); return c; }
+  if (op.type === 'clearAll') { c.clearedAll = true; c.roots = new Set(); c.exceptions = new Set(); return c; }
+  const n = normEntry(op.path);
+  const selected = isSelectedIn(c, n);
+  if (op.type === 'check') {
+    if (selected) return c;
+    const e = coveringExclusion(c, n);
+    if (e === n) {
+      c.exceptions.delete(n);
+      normalizeExceptions(c);
+      if (c.clearedAll && !coveredByRoot(c, n)) c.roots.add(n);
+      normalizeRoots(c);
+      enforceInvR(c);
+      return c;
+    }
+    if (e) return splitIn(c, e, n);
+    c.roots.add(n);
+    c.exceptions.delete(n);
+    normalizeRoots(c);
+    normalizeExceptions(c);
+    enforceInvR(c);
+    return c;
+  }
+  if (!selected) return c;
+  c.exceptions.add(n);
+  normalizeExceptions(c);
+  c.roots.delete(n);
+  normalizeRoots(c);
+  enforceInvR(c);
+  return c;
+}
+
+function payloadCase(c) {
+  if (!c.clearedAll && c.exceptions.size === 0) return 'A';
+  if (c.clearedAll && c.exceptions.size === 0) return 'B';
+  return 'C';
+}
+
+/** 该候选意图还需要哪些层级数据。阶段一全量列举一次即满足。 */
+function requiredLevels(c) {
+  return (payloadCase(c) === 'C' && !state.x.complete) ? [{ kind: 'full' }] : [];
+}
+
+/**
+ * 物化通道契约（T5 的退化替身，尚未实现）：
+ *   POST /api/entries { path, password } -> { ok, entries: [...], savedPasswordUsed }
+ * 阶段一每次调用都重新列举整个归档；T5 落地后替换为按层/快照返回。
+ */
+async function ensureLoaded() {
+  const x = state.x;
+  try {
+    const r = await api('/entries', { path: x.path, password: x.pw });
+    ingestEntries(r.entries || [], true);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/** 可恢复预检状态机（冻结稿 §1.3）。任一阶段过期/取消/失败/超限都不改真实意图。 */
+async function precheck(op, snap) {
+  const x = state.x;
+  const stale = () => x.intentRev !== snap.rev || x.opSeq !== snap.opSeq;
+  let cand = simulate(op, x);
+  for (let guard = 0; guard < 8; guard += 1) {
+    if (stale()) return { ok: false, reason: 'stale' };
+    const need = requiredLevels(cand);
+    if (!need.length) break;
+    const ok = await ensureLoaded();
+    if (stale()) return { ok: false, reason: 'stale' };
+    if (!ok) return { ok: false, reason: 'load-failed' };
+    const cap = capCheck();
+    if (!cap.ok) return { ok: false, reason: 'cap', detail: cap };
+    cand = simulate(op, x);
+  }
+  if (stale()) return { ok: false, reason: 'stale' };
+  return { ok: true, next: cand, snap };
+}
+
+/** 提交已预检的 next —— 不重放 apply(op)。 */
+function commit(next, snap) {
+  const x = state.x;
+  if (x.intentRev !== snap.rev || x.opSeq !== snap.opSeq) return false;
+  x.clearedAll = next.clearedAll;
+  x.roots = next.roots;
+  x.exceptions = next.exceptions;
+  x.intentRev += 1;
+  return true;
+}
+
+/**
+ * 同步快路径：无需物化时立即提交，保持与改造前一致的即时反馈。
+ * 只有真正需要加载层级时才走异步预检（带进度与取消语义）。
+ */
+function applyOp(op) {
+  const x = state.x;
+  if (!x.selSupported || x.busy) return;
+  const snap = { rev: x.intentRev, opSeq: ++x.opSeq };
+  const cand = simulate(op, x);
+  if (!requiredLevels(cand).length) {
+    commit(cand, snap);
+    updateSelectionUI();
+    return;
+  }
+  applyOpAsync(op, snap);
+}
+
+async function applyOpAsync(op, snap) {
+  const x = state.x;
+  x.busy = true;
+  x.busyMsg = '正在确认选择范围…';
+  updateSelectionUI();
+  const res = await precheck(op, snap);
+  if (res.ok) {
+    if (!commit(res.next, res.snap)) {
+      // 过期：意图未被修改，丢弃结果即可
+    }
+  } else if (res.reason === 'cap') {
+    const d = res.detail;
+    toast(d.reason === 'L>5'
+      ? '目录嵌套超过 5 层，暂不支持部分选择；可选整个目录或整包解压'
+      : `该选择需加载 ${d.dirs} 个目录 × ${d.size} 个条目，超出当前上限；可选整个目录或整包解压`, 'err');
+  } else if (res.reason === 'load-failed') {
+    toast('无法读取完整目录，选择未变更', 'err');
+  }
+  x.busy = false;
+  x.busyMsg = '';
+  updateSelectionUI();
+}
+
+/* ------------------------------ payload ------------------------------ */
+function normalizeRootsList(roots) {
   const out = [];
-  map.forEach((_e, path) => { if (path.startsWith(prefix)) out.push(path); });
+  for (const r of [...roots].sort((a, b) => a.length - b.length)) {
+    let covered = false;
+    for (const o of out) if (r.startsWith(o + '/')) { covered = true; break; }
+    if (!covered) out.push(r);
+  }
   return out;
 }
 
-function isFullySelectedDir(dir, map) {
-  if (!state.x.sel.has(dir)) return false;
-  return descendantsOf(dir, map).every((p) => state.x.sel.has(p));
-}
-
-/** Keep the invariant "a directory is in `sel` iff its whole subtree is
- *  selected".  Without it, sending the parent directory to the engine would
- *  re-include a child the user explicitly unchecked. */
-function refreshAncestors(path) {
-  const map = entryMap();
-  let cur = path;
-  while (cur.includes('/')) {
-    cur = cur.slice(0, cur.lastIndexOf('/'));
-    const info = map.get(cur);
-    if (!info || !info.isDir) continue;
-    // Judge the directory by its descendants only.  If `cur` itself were in
-    // the "all selected" list, a half-selected parent (already removed from
-    // sel) could never be restored by re-checking its last missing child.
-    const descendants = descendantsOf(cur, map);
-    const full = descendants.length
-      ? descendants.every((p) => state.x.sel.has(p))
-      : state.x.sel.has(cur);   // empty directory: keep its own explicit state
-    if (full) state.x.sel.add(cur);
-    else state.x.sel.delete(cur);
+function emit(d, out) {
+  const kids = directChildrenOf(d);
+  if (!kids) throw new Error('内部不变式违例：emit 需要完整子层 ' + d);
+  for (const c of kids) {
+    if (!hasSelectedWithinIn(state.x, c)) continue;
+    if (!isDirPath(c) || canEmitWholeIn(state.x, c)) out.push(c);
+    else emit(c, out);
   }
 }
 
-function normalizeSelection() {
-  const x = state.x;
-  const map = entryMap();
-  const dirs = [...map.keys()]
-    .filter((p) => map.get(p).isDir)
-    .sort((a, b) => b.split('/').length - a.split('/').length);
-  for (const dir of dirs) {
-    if (!x.sel.has(dir)) continue;
-    if (!descendantsOf(dir, map).every((p) => x.sel.has(p))) x.sel.delete(dir);
-  }
-  x.selAll = map.size > 0 && x.sel.size === map.size;
-}
-
-/** Exact engine request for the current selection.
- *  null  -> all entries selected: omit `entries` and keep the whole-archive
- *           path (also correct when the backend list is capped).
- *  array -> minimal set of selected files plus topmost fully selected dirs;
- *           partially selected dirs are never sent, so a child the user
- *           unchecked can never come back through a parent subtree. */
+/**
+ * 精确下发集合。**不再触发网络或物化** —— 只消费预检已保证完整的数据；
+ * 缺少完整层级视为内部不变式违例，不是提交后再次拒绝。
+ */
 function selectionPayload() {
   const x = state.x;
   if (!x.selSupported) return null;
-  const map = entryMap();
-  if (!map.size) return null;
-  if (x.sel.size === map.size) return null;
-  const picked = [];
-  map.forEach((info, path) => {
-    if (!x.sel.has(path)) return;
-    const parts = path.split('/');
-    let covered = false;
-    for (let i = 1; i < parts.length; i += 1) {
-      const ancestor = parts.slice(0, i).join('/');
-      if (x.sel.has(ancestor) && map.get(ancestor) && map.get(ancestor).isDir) {
-        covered = true;
-        break;
-      }
-    }
-    if (!covered) picked.push(path);
-  });
-  return picked;
+  const k = payloadCase(x);
+  if (k === 'A') return null;
+  if (k === 'B') return normalizeRootsList(x.roots);
+  if (!x.complete) throw new Error('内部不变式违例：情形 C 需要完整根层');
+  const out = [];
+  for (const r of rootChildren()) {
+    if (!hasSelectedWithinIn(x, r)) continue;
+    if (!isDirPath(r) || canEmitWholeIn(x, r)) out.push(r);
+    else emit(r, out);
+  }
+  return out;
 }
 
-function reconcileSelection() {
+/** 计数口径（冻结稿 §1.5）：payload 节点数 N + 未展开目录数 M。 */
+function selectionCounts() {
   const x = state.x;
-  const map = entryMap();
-  const list = [...map.keys()];
-  if (!x.selTouched) {
-    x.sel = new Set(list);
-    x.selAll = list.length > 0;
-    return;
+  if (!x.selSupported) return null;
+  if (payloadCase(x) === 'A') return { whole: true, n: 0, m: 0 };
+  let list;
+  try { list = selectionPayload(); } catch (_) { return null; }
+  const m = list.filter((p) => isDirPath(p) && !directChildrenOf(p)).length;
+  return { whole: false, n: list.length, m };
+}
+
+/**
+ * 主按钮计数：选中条目数（文件选中 + 目录可整棵下发）。
+ * 与 payload 长度不同 —— payload 会剔除被祖先目录覆盖的后代，
+ * 而按钮要显示用户视角的「选了几个条目」。半选父目录不计入。
+ */
+function selectedEntryCount() {
+  const x = state.x;
+  let n = 0;
+  for (const p of x.loaded.keys()) {
+    if (isDirPath(p)) { if (canEmitWholeIn(x, p)) n += 1; }
+    else if (isSelectedIn(x, p)) n += 1;
   }
-  x.sel = new Set(list.filter((p) => x.sel.has(p)));
-  normalizeSelection();
+  return n;
+}
+
+function resetIntent() {
+  const x = state.x;
+  x.clearedAll = false;
+  x.roots = new Set();
+  x.exceptions = new Set();
+  x.intentRev += 1;
 }
 
 function setSelColumn(show) {
@@ -815,26 +1080,35 @@ function updateSelectionUI() {
   const locked = !!info.needsPassword && !(info.entries || []).length;
   if (!x.path || x.loading || locked) return;
   const supported = x.selSupported;
-  const total = (info.entries || []).length;
-  const n = supported ? x.sel.size : 0;
+  const counts = supported ? selectionCounts() : null;
   const count = $('#x-sel-count');
-  if (count) count.textContent = supported
-    ? `已选 ${n} / ${total} 项`
-    : '当前格式不支持部分解压，将解压整包';
+  if (count) {
+    if (!supported) count.textContent = '当前格式不支持部分解压，将解压整包';
+    else if (x.busy) count.textContent = x.busyMsg || '正在确认选择范围…';
+    else if (!counts) count.textContent = '正在确认选择范围…';
+    else if (counts.whole) count.textContent = '整包解压';
+    else count.textContent = `已选 ${counts.n} 项`
+      + (counts.m > 0 ? ` · 含 ${counts.m} 个未展开目录（整棵子树计入）` : '');
+  }
   const allBox = $('#x-sel-all');
   if (allBox) {
-    allBox.checked = supported && total > 0 && n === total;
-    allBox.indeterminate = supported && n > 0 && n < total;
-    allBox.disabled = !supported;
+    const whole = supported && counts && counts.whole;
+    allBox.checked = !!whole;
+    allBox.indeterminate = supported && !!counts && !counts.whole && counts.n > 0;
+    allBox.disabled = !supported || x.busy;
+    // 全选框的 indeterminate 需覆盖「有选中但非全部」且含未展开目录的情形
+    if (supported && !whole && counts && counts.n > 0) allBox.indeterminate = true;
   }
   if (supported) {
-    const map = entryMap();
+    // 三态由意图谓词派生，不遍历 map —— 避免 O(行数 × map)。
+    // 冻结稿 §1.5：全选 = canEmitWhole；半选 = hasSelectedWithin && !canEmitWhole；
+    // 未选 = !hasSelectedWithin。目录不能只看 isSelectedIn（含例外的目录仍为 true）。
     document.querySelectorAll('#x-table tr[data-entry]').forEach((tr) => {
       const path = normEntry(tr.dataset.entry);
-      const info = map.get(path);
-      const on = x.sel.has(path);
-      const partial = !!info && info.isDir && !on
-        && descendantsOf(path, map).some((p) => x.sel.has(p));
+      const dir = isDirPath(path);
+      const has = hasSelectedWithinIn(x, path);
+      const on = dir ? canEmitWholeIn(x, path) : isSelectedIn(x, path);
+      const partial = dir && has && !on;
       tr.classList.toggle('is-selected', on);
       tr.classList.toggle('is-partial', partial);
       tr.setAttribute('aria-selected', on ? 'true' : 'false');
@@ -844,7 +1118,10 @@ function updateSelectionUI() {
   }
   const start = $('#x-start');
   if (supported) {
-    start.disabled = n === 0 || !!x.error;
+    // 按钮计数 = 选中条目数（半选父目录不计入），保持改造前语义。
+    // §1.5 的「整包解压」只针对 #x-sel-count，不改主按钮文案。
+    const n = selectedEntryCount();
+    start.disabled = n === 0 || !!x.error || x.busy;
     start.innerHTML = `解压选中 ${n} 项<kbd>⌘↵</kbd>`;
   } else {
     start.disabled = !x.info || !!x.error;
@@ -852,39 +1129,24 @@ function updateSelectionUI() {
   }
 }
 
+/** 目录行 = 整棵子树语义；已可整棵下发则取消，否则选中。 */
 function toggleEntry(path) {
   const x = state.x;
-  if (!x.selSupported) return;
-  const map = entryMap();
+  if (!x.selSupported || x.busy) return;
   const key = normEntry(path);
-  const info = map.get(key);
-  if (!info) return;
-  if (info.isDir) {
-    // Directory row = whole subtree, matching the API contract.  Clicking an
-    // indeterminate directory selects the full subtree; clicking a full one
-    // clears it.
-    const affected = [key, ...descendantsOf(key, map)];
-    const full = affected.every((p) => x.sel.has(p));
-    affected.forEach((p) => (full ? x.sel.delete(p) : x.sel.add(p)));
-  } else if (x.sel.has(key)) {
-    x.sel.delete(key);
-  } else {
-    x.sel.add(key);
-  }
-  refreshAncestors(key);
-  normalizeSelection();
-  x.selTouched = true;
-  updateSelectionUI();
+  if (!x.loaded.has(key) && !x.childIndex.has(key)) return;
+  const dir = isDirPath(key);
+  const type = dir
+    ? (canEmitWholeIn(x, key) ? 'uncheck' : 'check')
+    : (isSelectedIn(x, key) ? 'uncheck' : 'check');
+  applyOp({ type, path: key });
 }
 
+/** 全选／清空是全局意图复位，同时清空 roots 与 exceptions（幂等）。 */
 function selectAllEntries(on) {
   const x = state.x;
-  if (!x.selSupported) return;
-  const list = [...entryMap().keys()];
-  x.sel = new Set(on ? list : []);
-  x.selTouched = !on || x.selTouched;
-  x.selAll = on && list.length > 0;
-  updateSelectionUI();
+  if (!x.selSupported || x.busy) return;
+  applyOp({ type: on ? 'selectAll' : 'clearAll' });
 }
 
 function renderExtract() {
@@ -958,9 +1220,12 @@ function renderExtract() {
     return;
   }
 
+  // 列表未被后端截断时，已加载数据就是完整数据，无需网络即可满足情形 C。
+  // 已通过物化取得完整数据时不得被这次重绘覆盖回 false（否则预检会重复拉取）。
+  const alreadyComplete = x.complete;
+  ingestEntries(info.entries || [], alreadyComplete || !info.entriesTruncated);
   x.selSupported = partialSupported(info);
-  if (x.selSupported) reconcileSelection();
-  else { x.sel = new Set(); x.selAll = false; }
+  if (!x.selSupported) resetIntent();
   setSelColumn(x.selSupported);
 
   const rows = (info.entries || []).filter((e) => !e.isDir);
@@ -971,7 +1236,7 @@ function renderExtract() {
   more.classList.toggle('hidden', entries.length <= show.length);
   more.textContent = `显示全部 ${entries.length} 条`;
   $('#x-table').innerHTML = show.length ? show.map((e) => {
-    const on = x.selSupported && x.sel.has(normEntry(e.path));
+    const on = x.selSupported && isSelectedIn(x, normEntry(e.path));
     return `
     <tr data-entry="${esc(e.path)}" tabindex="0" class="${on ? 'is-selected' : ''}"
         aria-selected="${on ? 'true' : 'false'}">
@@ -995,7 +1260,9 @@ function renderExtract() {
   updateSelectionUI();
   const dest = finalDest('display');
   $('#x-outpath').textContent = midEllipsis(shortPath(dest), 56);
-  const sel = x.selSupported ? ` · 已选 ${x.sel.size} 项` : '';
+  const cnt = x.selSupported ? selectionCounts() : null;
+  const sel = !cnt ? '' : cnt.whole ? ' · 整包'
+    : ` · 已选 ${cnt.n} 项` + (cnt.m > 0 ? `（含 ${cnt.m} 个未展开目录）` : '');
   $('#x-outhint').textContent = x.error ? '无法解压该文件'
     : `${info.needsPassword ? '需要密码' : '无需密码'} · 重名 ${({ rename: '自动改名', overwrite: '覆盖', skip: '跳过' })[x.overwrite]}${sel}`;
 }
@@ -1488,11 +1755,22 @@ async function loadArchive(path) {
   state.x.dest = dirName(path);
   state.x.pw = '';
   state.x.remember = false;
-  // A new archive starts from its own default selection (all entries).
-  state.x.sel = new Set();
-  state.x.selAll = false;
-  state.x.selTouched = false;
-  state.x.selSupported = false;
+  // 新归档从默认意图开始：零例外 = 整包（情形 A）。
+  const sx = state.x;
+  sx.clearedAll = false;
+  sx.roots = new Set();
+  sx.exceptions = new Set();
+  sx.intentRev += 1;
+  sx.opSeq = 0;
+  sx.loaded = new Map();
+  sx.childIndex = new Map();
+  sx.rootList = [];
+  sx.complete = false;
+  sx.dirCount = 0;
+  sx.maxDepth = 0;
+  sx.busy = false;
+  sx.busyMsg = '';
+  sx.selSupported = false;
   $('#x-pw').value = '';
   $('#x-pw').type = 'password';
   setView('extract');
@@ -1673,14 +1951,22 @@ async function startCompress() {
 async function startExtract(onExists) {
   const x = state.x;
   if (!x.path || !x.info) return;
-  if (x.selSupported && x.sel.size === 0) return;   // primary button is disabled
-  // All selected = the historical whole-archive request (omitting entries also
-  // works when the backend capped the listing).  An explicit subset sends the
-  // exact selected files plus only *fully* selected directories; a partially
-  // selected parent is never sent as a subtree (that used to resurrect a child
-  // the user had just unchecked).
-  const entries = selectionPayload();
+  if (x.selSupported && x.busy) return;
+  // selectionPayload() 不再触发网络或物化：预检已保证数据完整。
+  // 缺少完整层级属内部不变式违例，不是提交后再次拒绝。
+  let entries;
+  try {
+    entries = selectionPayload();
+  } catch (_) {
+    toast('选择状态不完整，请重新选择', 'err');
+    return;
+  }
   if (x.selSupported && entries && entries.length === 0) return;
+  // D2-2：UI 提交前拒绝超 1000 条（服务端 _MAX_PARTIAL_ENTRIES 同样会 400）。
+  if (entries && entries.length > 1000) {
+    toast(`一次最多选择 1000 个条目（当前 ${entries.length} 个）；可改选整个目录以整棵子树下发`, 'err');
+    return;
+  }
   try {
     const r = await api('/extract', {
       path: x.path,

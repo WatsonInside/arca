@@ -663,7 +663,7 @@ def _run(profile, state):
             && document.querySelector('#x-sel-all').checked
             && !document.querySelector('#x-sel-all').indeterminate
             && document.querySelector('#x-start').textContent.includes('解压选中 6 项')
-            && document.querySelector('#x-sel-count').textContent.includes('已选 6 / 6');
+            && document.querySelector('#x-sel-count').textContent.includes('整包解压');
         })()"""))
         # Reuse the same auto-folder destination: the first job's output is a
         # test artifact under DEMO, so removing it keeps the second extraction
