@@ -845,11 +845,46 @@ function splitIn(c, e, n) {
   for (const k of kids) if (k !== pathChild) c.exceptions.add(k);
   normalizeExceptions(c);
   if (pathChild === n) {
-    if (c.clearedAll && !coveredByRoot(c, n)) c.roots.add(n);
+    // roots 记录「用户显式勾选的节点」，与 clearedAll 无关：
+    // 非清空态下 n 虽已默认选中，但显式勾选事实必须留痕（计划 A 组第 4/7 行）。
+    if (!coveredByRoot(c, n)) c.roots.add(n);
     normalizeRoots(c);
+    enforceInvR(c);
     return c;
   }
   return splitIn(c, pathChild, n);
+}
+
+/**
+ * 符号化判断 split 链上是否还有未知层级。
+ * 不调用 splitIn —— 缺子层时它会抛不变式违例，而预检必须先有机会加载。
+ */
+function splitLevelMissing(c, e, n) {
+  let cur = e;
+  for (let guard = 0; guard < 32; guard += 1) {
+    const kids = directChildrenOf(cur);
+    if (!kids) return true;
+    const pathChild = kids.find((k) => n === k || n.startsWith(k + '/'));
+    if (!pathChild) return false;
+    if (pathChild === n) return false;
+    cur = pathChild;
+  }
+  return false;
+}
+
+/**
+ * 符号化判断本次操作是否有任何需要的层级尚未就绪。
+ * **必须先于 simulate 调用** —— simulate 会在缺子层时经 splitIn 抛错，
+ * 直接调用会让可恢复预检状态机失去加载的机会（冻结稿 §1.3 第 2 步）。
+ */
+function needsAnyLevel(op, c) {
+  if (payloadCase(c) === 'C' && !state.x.complete) return true;
+  if (op.type !== 'check') return false;
+  const n = normEntry(op.path);
+  if (isSelectedIn(c, n)) return false;
+  const e = coveringExclusion(c, n);
+  if (!e || e === n) return false;
+  return splitLevelMissing(c, e, n);
 }
 
 /** 纯函数：在候选意图上模拟一次操作，不触碰真实意图层。 */
@@ -865,12 +900,17 @@ function simulate(op, base) {
     if (e === n) {
       c.exceptions.delete(n);
       normalizeExceptions(c);
-      if (c.clearedAll && !coveredByRoot(c, n)) c.roots.add(n);
+      // 同 splitIn：显式勾选与 clearedAll 无关，必须记入 roots。
+      if (!coveredByRoot(c, n)) c.roots.add(n);
       normalizeRoots(c);
       enforceInvR(c);
       return c;
     }
-    if (e) return splitIn(c, e, n);
+    if (e) {
+      const out = splitIn(c, e, n);
+      enforceInvR(out);
+      return out;
+    }
     c.roots.add(n);
     c.exceptions.delete(n);
     normalizeRoots(c);
@@ -914,24 +954,35 @@ async function ensureLoaded() {
   }
 }
 
-/** 可恢复预检状态机（冻结稿 §1.3）。任一阶段过期/取消/失败/超限都不改真实意图。 */
+/**
+ * 可恢复预检状态机（冻结稿 §1.3）。
+ * 任一阶段过期／取消／失败／超限都不改真实意图。
+ *
+ * 关键：先用 needsAnyLevel 符号化判断缺哪些层，**不要先 simulate** ——
+ * simulate 会在缺子层时经 splitIn 抛不变式违例，使状态机失去加载机会。
+ */
 async function precheck(op, snap) {
   const x = state.x;
   const stale = () => x.intentRev !== snap.rev || x.opSeq !== snap.opSeq;
-  let cand = simulate(op, x);
   for (let guard = 0; guard < 8; guard += 1) {
     if (stale()) return { ok: false, reason: 'stale' };
-    const need = requiredLevels(cand);
-    if (!need.length) break;
+    if (!needsAnyLevel(op, x)) {
+      let cand;
+      try {
+        cand = simulate(op, x);
+      } catch (err) {
+        // 加载后仍缺层：真·内部不变式违例，不提交
+        return { ok: false, reason: 'invariant', detail: String((err && err.message) || err) };
+      }
+      if (!requiredLevels(cand).length) return { ok: true, next: cand, snap };
+    }
     const ok = await ensureLoaded();
     if (stale()) return { ok: false, reason: 'stale' };
     if (!ok) return { ok: false, reason: 'load-failed' };
     const cap = capCheck();
     if (!cap.ok) return { ok: false, reason: 'cap', detail: cap };
-    cand = simulate(op, x);
   }
-  if (stale()) return { ok: false, reason: 'stale' };
-  return { ok: true, next: cand, snap };
+  return { ok: false, reason: 'load-failed' };
 }
 
 /** 提交已预检的 next —— 不重放 apply(op)。 */
@@ -953,11 +1004,20 @@ function applyOp(op) {
   const x = state.x;
   if (!x.selSupported || x.busy) return;
   const snap = { rev: x.intentRev, opSeq: ++x.opSeq };
-  const cand = simulate(op, x);
-  if (!requiredLevels(cand).length) {
-    commit(cand, snap);
-    updateSelectionUI();
-    return;
+  // 先符号化判断是否缺层；缺层则直接进异步预检，不得先 simulate（会抛错）。
+  if (!needsAnyLevel(op, x)) {
+    let cand;
+    try {
+      cand = simulate(op, x);
+    } catch (_) {
+      applyOpAsync(op, snap);
+      return;
+    }
+    if (!requiredLevels(cand).length) {
+      commit(cand, snap);
+      updateSelectionUI();
+      return;
+    }
   }
   applyOpAsync(op, snap);
 }
@@ -979,6 +1039,8 @@ async function applyOpAsync(op, snap) {
       : `该选择需加载 ${d.dirs} 个目录 × ${d.size} 个条目，超出当前上限；可选整个目录或整包解压`, 'err');
   } else if (res.reason === 'load-failed') {
     toast('无法读取完整目录，选择未变更', 'err');
+  } else if (res.reason === 'invariant') {
+    toast('目录结构不完整，选择未变更', 'err');
   }
   x.busy = false;
   x.busyMsg = '';
