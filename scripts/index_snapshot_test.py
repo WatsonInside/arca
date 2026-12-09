@@ -129,6 +129,36 @@ class SnapshotStoreTests(unittest.TestCase):
         many = indexsnap.estimate_bytes([{"path": "a"} for _ in range(1000)])
         self.assertGreater(many, one * 100)
 
+    def test_rss_factor_adapts_to_pooled_field_cardinality(self):
+        # 三种池化字段共享程度：全共享→0.8，某一字段全唯一→抬升，全唯一→1.0。
+        shared = [{"method": "Deflate", "attributes": "A_ -rw-r--r--",
+                   "modified": "2026-01-01 00:00:00"} for _ in range(256)]
+        # attributes 全唯一，其余两项仍共享；系数应被 attrs 单独抬升。
+        mixed = [{"method": "Deflate", "attributes": f"A_{n:08x}",
+                  "modified": "2026-01-01 00:00:00"} for n in range(256)]
+        all_unique = [{"method": f"m{n}", "attributes": f"A_{n:08x}",
+                       "modified": f"2026-01-01 00:00:{n % 60:02d}"}
+                      for n in range(256)]
+        # 全共享时仍有 1 个对象（比例 1/256），系数微高于 0.8 属预期。
+        self.assertAlmostEqual(indexsnap._rss_factor(shared), 0.8, delta=0.01)
+        self.assertGreater(indexsnap._rss_factor(mixed), 0.9)
+        self.assertAlmostEqual(indexsnap._rss_factor(all_unique), 1.0, places=3)
+
+    def test_estimate_bytes_does_not_underestimate_unique_attributes(self):
+        # 全唯一属性归档：估算不应显著低于按 getsizeof 记账的实际占用。
+        entries = [{"path": f"dir/file-{n:06d}.txt", "size": n, "packed": n,
+                    "modified": f"2026-01-01 00:00:{n % 60:02d}", "isDir": False,
+                    "encrypted": False, "crc": f"{n:08X}", "method": f"m{n}",
+                    "attributes": f"A_{n:08x} -rw-r--r--"} for n in range(2000)]
+        est = indexsnap.estimate_bytes(entries)
+        step = max(1, len(entries) // 256)
+        sample = entries[::step][:256]
+        raw = (sys.getsizeof(entries)
+               + sum(indexsnap._entry_bytes(e) for e in sample)
+               / len(sample) * len(entries))
+        self.assertGreaterEqual(est, raw * 0.98)
+        self.assertLessEqual(est, raw * 1.02)
+
     def test_invalidate_drops_every_context_of_one_path(self):
         path = self.root / "c.bin"
         path.write_bytes(b"c")

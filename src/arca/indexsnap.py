@@ -40,6 +40,10 @@ import time
 # 256 MiB 预算下永远触发不了 —— 留着只会让人误以为条数是有效约束，故已移除。
 # 单个快照超预算时保留它（否则 T5 对最大归档直接失效），但绝不同时留两份。
 # 列举改为流式解析后，最大归档已经落在预算之内，这条兜底只剩理论意义。
+# 保留它：它仍是有意的防御线 —— 若真有单个快照超预算，淘汰它等于让 T5 对最大
+# 归档直接失效（与本功能的存在前提相悖）。字节上限约束的是「同时留几份」，
+# 不是「这份能不能留」。index_snapshot_test 的
+# test_byte_budget_evicts_but_never_the_last_snapshot 锁住该行为。
 MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
 MAX_SNAPSHOTS = 8
 # TTL：会话内长时间未访问即视为失效，避免陈旧快照长期占用内存。
@@ -107,25 +111,49 @@ def _entry_bytes(entry: dict) -> int:
     return total
 
 
-# 实测校准：200,000 条的快照在本机 getsizeof 口径约 683 B/条，而进程 RSS
+# 实测校准：200,000 条的 utf8 快照在本机 getsizeof 口径约 683 B/条，而进程 RSS
 # 增量约 476 B/条（100,000 条约 543 B/条）。系数小于 1 是因为 _entry_bytes
 # 对每个条目的 method / attributes / modified 都按各自大小计数，而这些值在
-# 列举时已经池化成寥寥几个共享对象。取 0.8 而不是 0.70 的实测值，是为了让
-# 预算在最大归档上略偏保守：200,000 条估 104 MiB，实测 91 MiB。
+# 列举时已经池化成寥寥几个共享对象 —— getsizeof 因此系统性高估。
+#
+# 但池化收益取决于字段基数：attributes 几乎全唯一时（例如带唯一标记），池化
+# 不再省内存，getsizeof 已接近真实占用，固定 0.8 会低估约 10%（实测 200k
+# 全唯一属性 est/real=0.899），让字节预算偏松。系数按样本里池化字段的对象
+# 唯一比例在 [_RSS_FACTOR, 1.0] 之间自适应：高度共享仍用 0.8（200k 估 104
+# MiB / 实测 91 MiB，偏保守），全唯一退回 1.0（est/real=1.12）。取三个字段
+# 中的最大系数，任一字段失去池化收益时都不会低估。
 _RSS_FACTOR = 0.8
+_RSS_FACTOR_MAX = 1.0
+_POOL_FIELDS = ("method", "attributes", "modified")
+
+
+def _rss_factor(sample) -> float:
+    """样本里池化字段的对象共享程度 -> 估算系数（共享越多折扣越大）。"""
+    if not sample:
+        return _RSS_FACTOR
+    factor = _RSS_FACTOR
+    for key in _POOL_FIELDS:
+        seen = set()
+        for e in sample:
+            if isinstance(e, dict):
+                seen.add(id(e.get(key)))
+        ratio = len(seen) / len(sample)
+        factor = max(factor,
+                     _RSS_FACTOR + (_RSS_FACTOR_MAX - _RSS_FACTOR) * ratio)
+    return factor
 
 
 def estimate_bytes(entries) -> int:
     """Sampling estimate of the retained footprint.  Measuring all 200k entries
     would cost more than the budget it protects, so up to 256 evenly spaced
-    entries are measured and scaled by _RSS_FACTOR."""
+    entries are measured and scaled by an adaptive RSS factor (see _rss_factor)."""
     count = len(entries)
     if not count:
         return sys.getsizeof(entries)
     step = max(1, count // 256)
     sample = entries[::step][:256]
     per = sum(_entry_bytes(e) for e in sample) / len(sample)
-    return int((sys.getsizeof(entries) + per * count) * _RSS_FACTOR)
+    return int((sys.getsizeof(entries) + per * count) * _rss_factor(sample))
 
 
 class Snapshot:
