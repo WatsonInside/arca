@@ -126,17 +126,25 @@ def _entry_bytes(entry: dict) -> int:
 #     _POOLED_HEAP_FACTOR；共享字段的唯一对象数≈1，贡献自然趋近于零，不再
 #     需要用折扣系数去抵消高估。
 #
-# 实测标定（200k 合成条目，mach 当前 RSS 口径）：
+# 这是实测校准模型，不是严格上界：极短字符串（如 "m0" / "A0" / "t0"）的分配
+# 粒度使固定部分的 getsizeof 也略低于真实 RSS，加 4% 全局安全余量覆盖这类
+# 场景，避免预算在任意字段组合下偏松。
+#
+# 实测标定（200k 合成条目，mach 当前 RSS 口径，含安全余量）：
 #   场景                       est/real
-#   全共享                     1.080
-#   attributes 唯一            1.048
-#   attributes+modified 唯一   1.010
-#   三个字段全唯一             1.053
-# 真实 utf8-200k 语料（全共享）：est 97.3 MiB / RSS 90.2 MiB ≈ 1.08，保守侧。
+#   全共享                     1.12
+#   attributes 唯一            1.09
+#   attributes+modified 唯一   1.05
+#   三个字段全唯一             1.09
+#   method+modified（短串）     1.02
+#   短 attributes+modified      1.02
+# 真实 utf8-200k 语料（全共享）：est≈102 MiB / RSS≈90 MiB，保守侧。
 _POOL_FIELDS = ("method", "attributes", "modified")
 # 唯一字符串对象的真实堆成本 / sys.getsizeof，实测约 2(mach 当前 RSS 口径：
 # 72.7 B/条 vs getsizeof 约 36 B)。
 _POOLED_HEAP_FACTOR = 2.0
+# 实测校准模型的全局安全余量：覆盖短字符串等未单独标定的字段组合。
+_ESTIMATE_SAFETY = 1.04
 
 
 def estimate_bytes(entries) -> int:
@@ -180,7 +188,7 @@ def estimate_bytes(entries) -> int:
         avg_size = sum(seen.values()) / len(seen)
         pooled += distinct_ratio * count * avg_size * _POOLED_HEAP_FACTOR
 
-    return int(fixed + pooled)
+    return int((fixed + pooled) * _ESTIMATE_SAFETY)
 
 
 class Snapshot:

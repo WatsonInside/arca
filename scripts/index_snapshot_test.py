@@ -137,23 +137,38 @@ class SnapshotStoreTests(unittest.TestCase):
         "attr": 590.0,       # 实测 605.1
         "attr_mod": 730.0,   # 实测 746.0
         "all": 795.0,        # 实测 810.9
+        "meth_mod_short": 700.0,   # 实测 713.4（短 method + 短 modified）
+        "attr_mod_short": 700.0,   # 实测 713.4（短 attributes + 短 modified）
     }
 
     def _cardinality_entries(self, mode, n=20000):
-        """用与 _slt_entry 相同的池化结构构造条目：每条目独立字符串。"""
+        """用与 _slt_entry 相同的池化结构构造条目：每条目独立字符串。
+
+        *_short 模式用极短字符串（m0 / A0 / t0），其分配粒度使 getsizeof
+        记账偏低 —— 安全余量就是为覆盖这类组合而加。
+        """
         pool = {}
         entries = []
-        attr_u = mode in ("attr", "attr_mod", "all")
-        mod_u = mode in ("attr_mod", "all")
-        meth_u = mode == "all"
+        short = mode.endswith("_short")
+        base = mode[:-6] if short else mode
+        attr_u = base in ("attr", "attr_mod", "all")
+        mod_u = base in ("attr_mod", "all", "meth_mod")
+        meth_u = base in ("all", "meth_mod")
         for i in range(n):
+            if short:
+                modified = f"t{i}" if mod_u else "2026-01-01 00:00:00"
+                method = f"m{i}" if meth_u else "Deflate"
+                attributes = f"A{i}" if attr_u else "A_ -rw-r--r--"
+            else:
+                modified = f"m{i:08d}" if mod_u else "2026-01-01 00:00:00"
+                method = f"method-{i:08d}" if meth_u else "Deflate"
+                attributes = (f"A_{i:08x} -rw-r--r--" if attr_u
+                              else "A_ -rw-r--r--")
             data = {
                 "Path": f"dir/file-{i:06d}.txt", "Size": str(i),
                 "Packed Size": str(i),
-                "Modified": f"m{i:08d}" if mod_u else "2026-01-01 00:00:00",
-                "Method": f"method-{i:08d}" if meth_u else "Deflate",
-                "Attributes": f"A_{i:08x} -rw-r--r--" if attr_u
-                              else "A_ -rw-r--r--",
+                "Modified": modified, "Method": method,
+                "Attributes": attributes,
                 "Encrypted": "-", "CRC": f"{i:08X}",
             }
             entries.append(engine._slt_entry(data, pool))
@@ -170,8 +185,10 @@ class SnapshotStoreTests(unittest.TestCase):
             self.assertGreater(b, a * 1.05,
                                "%s -> %s 估算未随唯一字段数增长" % (m1, m2))
 
-    def test_estimate_never_underestimates_measured_rss(self):
+    def test_estimate_reaches_measured_rss_floors(self):
         # 拿估算与独立实测的 RSS 下界比，直接捕获低估（不是公式自证）。
+        # 名称刻意不写 never underestimate：这是实测校准模型 + 安全余量，
+        # 不是严格上界，断言仅限已标定场景。
         for mode, floor in self._RSS_BPE_FLOOR.items():
             entries = self._cardinality_entries(mode)
             est_bpe = indexsnap.estimate_bytes(entries) / len(entries)
