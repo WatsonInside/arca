@@ -35,11 +35,11 @@ import time
 
 # 内存上限（决策记录 §4「需有明确内存上限」）。
 #
-# 条目数不是内存量：实测 200,000 条的快照在本机占 314 MB（约 1.6 KB/条），
-# 早期按条目数给的上限等于放行几个 GB。因此以**字节预算**为主、条数为辅。
+# 只按字节记账：实测 200,000 条的快照在本机占 314 MB（约 1.6 KB/条），条目数
+# 当不了内存量。早期按条目数给的 2,000,000 条上限既等于放行几个 GB，又在
+# 256 MiB 预算下永远触发不了 —— 留着只会让人误以为条数是有效约束，故已移除。
 # 单个快照超预算时保留它（否则 T5 对最大归档直接失效），但绝不同时留两份。
 MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
-MAX_SNAPSHOT_ENTRIES = 2_000_000
 MAX_SNAPSHOTS = 8
 # TTL：会话内长时间未访问即视为失效，避免陈旧快照长期占用内存。
 SNAPSHOT_TTL_SECONDS = 900.0
@@ -200,18 +200,15 @@ class SnapshotStore:
         for key, snap in list(self._items.items()):
             if snap.expired():
                 self._items.pop(key, None)
-        entries = sum(s.entry_count for s in self._items.values())
         nbytes = sum(s.nbytes for s in self._items.values())
         while self._items:
             over_count = len(self._items) > MAX_SNAPSHOTS
             # 预算超了也至少留一份：把唯一的大快照踢掉等于让 T5 对最大归档失效。
-            over_budget = (entries > MAX_SNAPSHOT_ENTRIES
-                           or nbytes > MAX_SNAPSHOT_BYTES) and len(self._items) > 1
+            over_budget = nbytes > MAX_SNAPSHOT_BYTES and len(self._items) > 1
             if not over_count and not over_budget:
                 break
             oldest = min(self._items.items(), key=lambda kv: kv[1].accessed)
             self._items.pop(oldest[0], None)
-            entries -= oldest[1].entry_count
             nbytes -= oldest[1].nbytes
 
     def stats(self) -> dict:
@@ -221,7 +218,6 @@ class SnapshotStore:
                 "entries": sum(s.entry_count for s in self._items.values()),
                 "bytes": sum(s.nbytes for s in self._items.values()),
                 "max_snapshots": MAX_SNAPSHOTS,
-                "max_entries": MAX_SNAPSHOT_ENTRIES,
                 "max_bytes": MAX_SNAPSHOT_BYTES,
                 "ttl_seconds": SNAPSHOT_TTL_SECONDS,
             }

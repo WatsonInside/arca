@@ -89,19 +89,26 @@ class SnapshotStoreTests(unittest.TestCase):
             self.assertEqual(store.stats()["snapshots"], 2)
             self.assertIsNone(store.get(str(paths[0]), "ctx"))
 
-    def test_entry_cap_evicts_to_stay_under_the_memory_budget(self):
+    def test_budget_eviction_uses_estimated_bytes(self):
+        # 淘汰只看估算字节：条目数当不了内存量，条数上限已被移除。
         path = self.root / "b.bin"
         path.write_bytes(b"b")
         store = indexsnap.SnapshotStore()
         ident = indexsnap.identity(str(path))
-        with patch.object(indexsnap, "MAX_SNAPSHOT_ENTRIES", 2):
-            store.put(str(path), "c1", ident, {"entries": [1, 2]})
-            store.put(str(path), "c2", ident, {"entries": [3]})
+        entries = [{"path": f"dir/file-{n:05}.txt", "size": n, "packed": n,
+                    "modified": "2026-01-01 00:00:00", "isDir": False,
+                    "encrypted": False, "crc": "00000000", "method": "Deflate",
+                    "attributes": "A_ -rw-r--r--"} for n in range(200)]
+        one = indexsnap.estimate_bytes(entries)
+        self.assertGreater(one, 0)
+        with patch.object(indexsnap, "MAX_SNAPSHOT_BYTES", int(one * 1.5)):
+            store.put(str(path), "c1", ident, {"entries": entries})
+            store.put(str(path), "c2", ident, {"entries": entries})
             stats = store.stats()
-        # 上限是「超过即淘汰」：2 条刚好不淘汰，第三条进来后最久未用的那份被踢掉。
-        self.assertEqual(stats["entries"], 1)
         self.assertEqual(stats["snapshots"], 1)
+        self.assertEqual(stats["entries"], 200)
         self.assertIsNone(store.get(str(path), "c1"))
+        self.assertNotIn("max_entries", stats)
 
     def test_byte_budget_evicts_but_never_the_last_snapshot(self):
         path = self.root / "d.bin"
