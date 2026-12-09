@@ -129,35 +129,56 @@ class SnapshotStoreTests(unittest.TestCase):
         many = indexsnap.estimate_bytes([{"path": "a"} for _ in range(1000)])
         self.assertGreater(many, one * 100)
 
-    def test_rss_factor_adapts_to_pooled_field_cardinality(self):
-        # 三种池化字段共享程度：全共享→0.8，某一字段全唯一→抬升，全唯一→1.0。
-        shared = [{"method": "Deflate", "attributes": "A_ -rw-r--r--",
-                   "modified": "2026-01-01 00:00:00"} for _ in range(256)]
-        # attributes 全唯一，其余两项仍共享；系数应被 attrs 单独抬升。
-        mixed = [{"method": "Deflate", "attributes": f"A_{n:08x}",
-                  "modified": "2026-01-01 00:00:00"} for n in range(256)]
-        all_unique = [{"method": f"m{n}", "attributes": f"A_{n:08x}",
-                       "modified": f"2026-01-01 00:00:{n % 60:02d}"}
-                      for n in range(256)]
-        # 全共享时仍有 1 个对象（比例 1/256），系数微高于 0.8 属预期。
-        self.assertAlmostEqual(indexsnap._rss_factor(shared), 0.8, delta=0.01)
-        self.assertGreater(indexsnap._rss_factor(mixed), 0.9)
-        self.assertAlmostEqual(indexsnap._rss_factor(all_unique), 1.0, places=3)
+    # 池化字段基数校准：四种场景的每条目真实 RSS 下界（mach 当前 RSS 口径，
+    # 200k 合成条目实测）。用独立测得的 RSS 作基准，而不是拿估算跟同一公式的
+    # 记账值自证 —— 后者正是 338079a 的测试漏掉低估问题的原因。
+    _RSS_BPE_FLOOR = {
+        "pooled": 460.0,     # 实测 472.8
+        "attr": 590.0,       # 实测 605.1
+        "attr_mod": 730.0,   # 实测 746.0
+        "all": 795.0,        # 实测 810.9
+    }
 
-    def test_estimate_bytes_does_not_underestimate_unique_attributes(self):
-        # 全唯一属性归档：估算不应显著低于按 getsizeof 记账的实际占用。
-        entries = [{"path": f"dir/file-{n:06d}.txt", "size": n, "packed": n,
-                    "modified": f"2026-01-01 00:00:{n % 60:02d}", "isDir": False,
-                    "encrypted": False, "crc": f"{n:08X}", "method": f"m{n}",
-                    "attributes": f"A_{n:08x} -rw-r--r--"} for n in range(2000)]
-        est = indexsnap.estimate_bytes(entries)
-        step = max(1, len(entries) // 256)
-        sample = entries[::step][:256]
-        raw = (sys.getsizeof(entries)
-               + sum(indexsnap._entry_bytes(e) for e in sample)
-               / len(sample) * len(entries))
-        self.assertGreaterEqual(est, raw * 0.98)
-        self.assertLessEqual(est, raw * 1.02)
+    def _cardinality_entries(self, mode, n=20000):
+        """用与 _slt_entry 相同的池化结构构造条目：每条目独立字符串。"""
+        pool = {}
+        entries = []
+        attr_u = mode in ("attr", "attr_mod", "all")
+        mod_u = mode in ("attr_mod", "all")
+        meth_u = mode == "all"
+        for i in range(n):
+            data = {
+                "Path": f"dir/file-{i:06d}.txt", "Size": str(i),
+                "Packed Size": str(i),
+                "Modified": f"m{i:08d}" if mod_u else "2026-01-01 00:00:00",
+                "Method": f"method-{i:08d}" if meth_u else "Deflate",
+                "Attributes": f"A_{i:08x} -rw-r--r--" if attr_u
+                              else "A_ -rw-r--r--",
+                "Encrypted": "-", "CRC": f"{i:08X}",
+            }
+            entries.append(engine._slt_entry(data, pool))
+        return entries
+
+    def test_estimate_grows_with_each_lost_pooling_field(self):
+        # 回归 338079a 的缺陷：旧实现取三字段唯一比例的最大值并封顶 1.0，
+        # 第二个字段变唯一时估算不变（attr / attr_mod 都是 129.53 MiB），
+        # 而 RSS 从 605 涨到 746 B/条 —— 低估 9%。估算必须随字段数单调增长。
+        modes = ("pooled", "attr", "attr_mod", "all")
+        ests = [indexsnap.estimate_bytes(self._cardinality_entries(m))
+                for m in modes]
+        for a, b, m1, m2 in zip(ests, ests[1:], modes, modes[1:]):
+            self.assertGreater(b, a * 1.05,
+                               "%s -> %s 估算未随唯一字段数增长" % (m1, m2))
+
+    def test_estimate_never_underestimates_measured_rss(self):
+        # 拿估算与独立实测的 RSS 下界比，直接捕获低估（不是公式自证）。
+        for mode, floor in self._RSS_BPE_FLOOR.items():
+            entries = self._cardinality_entries(mode)
+            est_bpe = indexsnap.estimate_bytes(entries) / len(entries)
+            self.assertGreaterEqual(
+                est_bpe, floor,
+                "%s: 估算 %.1f B/条 < 实测 RSS 下界 %.1f B/条" %
+                (mode, est_bpe, floor))
 
     def test_invalidate_drops_every_context_of_one_path(self):
         path = self.root / "c.bin"

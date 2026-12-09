@@ -111,49 +111,76 @@ def _entry_bytes(entry: dict) -> int:
     return total
 
 
-# 实测校准：200,000 条的 utf8 快照在本机 getsizeof 口径约 683 B/条，而进程 RSS
-# 增量约 476 B/条（100,000 条约 543 B/条）。系数小于 1 是因为 _entry_bytes
-# 对每个条目的 method / attributes / modified 都按各自大小计数，而这些值在
-# 列举时已经池化成寥寥几个共享对象 —— getsizeof 因此系统性高估。
+# 估算模型（2026-12-09 复核后重建）。原实现把整条目的 getsizeof 记账乘一个
+# 标量系数，无法同时覆盖两端：共享字段上 getsizeof 因重复计数而高估，唯一
+# 字段上又低于真实堆成本。更糟的是它取三个池化字段「唯一比例」的最大值并
+# 封顶 1.0 —— 两个以上字段同时失去池化收益时（如 attributes + modified 都
+# 唯一），记账几乎不变而 RSS 持续上涨，实测 est/real 低到 0.84（低估 16%）。
 #
-# 但池化收益取决于字段基数：attributes 几乎全唯一时（例如带唯一标记），池化
-# 不再省内存，getsizeof 已接近真实占用，固定 0.8 会低估约 10%（实测 200k
-# 全唯一属性 est/real=0.899），让字节预算偏松。系数按样本里池化字段的对象
-# 唯一比例在 [_RSS_FACTOR, 1.0] 之间自适应：高度共享仍用 0.8（200k 估 104
-# MiB / 实测 91 MiB，偏保守），全唯一退回 1.0（est/real=1.12）。取三个字段
-# 中的最大系数，任一字段失去池化收益时都不会低估。
-_RSS_FACTOR = 0.8
-_RSS_FACTOR_MAX = 1.0
+# 正确做法是分字段记账：
+#   * 固定部分（dict + 列表槽位 + 非池化字段 path/crc/size/...）按 getsizeof
+#     逐条统计 —— 实测这部分 getsizeof 已接近真实堆成本（288+221 vs 283+...）。
+#   * 池化字段（method/attributes/modified）按样本里的对象唯一比例外推唯一
+#     对象数，乘单个对象的 getsizeof。唯一字符串在堆上约占 getsizeof 的 2 倍
+#     （malloc 元数据 + 分配粒度，实测 72.7 B/条 vs getsizeof 约 36 B），故乘
+#     _POOLED_HEAP_FACTOR；共享字段的唯一对象数≈1，贡献自然趋近于零，不再
+#     需要用折扣系数去抵消高估。
+#
+# 实测标定（200k 合成条目，mach 当前 RSS 口径）：
+#   场景                       est/real
+#   全共享                     1.080
+#   attributes 唯一            1.048
+#   attributes+modified 唯一   1.010
+#   三个字段全唯一             1.053
+# 真实 utf8-200k 语料（全共享）：est 97.3 MiB / RSS 90.2 MiB ≈ 1.08，保守侧。
 _POOL_FIELDS = ("method", "attributes", "modified")
-
-
-def _rss_factor(sample) -> float:
-    """样本里池化字段的对象共享程度 -> 估算系数（共享越多折扣越大）。"""
-    if not sample:
-        return _RSS_FACTOR
-    factor = _RSS_FACTOR
-    for key in _POOL_FIELDS:
-        seen = set()
-        for e in sample:
-            if isinstance(e, dict):
-                seen.add(id(e.get(key)))
-        ratio = len(seen) / len(sample)
-        factor = max(factor,
-                     _RSS_FACTOR + (_RSS_FACTOR_MAX - _RSS_FACTOR) * ratio)
-    return factor
+# 唯一字符串对象的真实堆成本 / sys.getsizeof，实测约 2(mach 当前 RSS 口径：
+# 72.7 B/条 vs getsizeof 约 36 B)。
+_POOLED_HEAP_FACTOR = 2.0
 
 
 def estimate_bytes(entries) -> int:
-    """Sampling estimate of the retained footprint.  Measuring all 200k entries
-    would cost more than the budget it protects, so up to 256 evenly spaced
-    entries are measured and scaled by an adaptive RSS factor (see _rss_factor)."""
+    """Sampling estimate of retained RSS footprint.
+
+    Measuring all 200k entries would cost more than the budget it protects, so
+    up to 256 evenly spaced entries are measured.  Fixed per-entry cost is
+    extrapolated by getsizeof; pooled fields are extrapolated from the number
+    of distinct objects seen in the sample, so the estimate grows when more
+    of them lose pooling (rather than saturating at a scalar factor).
+    """
     count = len(entries)
     if not count:
         return sys.getsizeof(entries)
     step = max(1, count // 256)
     sample = entries[::step][:256]
-    per = sum(_entry_bytes(e) for e in sample) / len(sample)
-    return int((sys.getsizeof(entries) + per * count) * _rss_factor(sample))
+
+    fixed = 0.0
+    for e in sample:
+        fixed += sys.getsizeof(e) + 8          # dict + list slot
+        values = getattr(e, "values", None)
+        if values is None:
+            continue
+        for key, value in e.items():
+            if key not in _POOL_FIELDS:
+                fixed += sys.getsizeof(value)
+    fixed = fixed / len(sample) * count + sys.getsizeof(entries)
+
+    pooled = 0.0
+    for key in _POOL_FIELDS:
+        # id -> getsizeof：同一共享对象只记一次，外推其在全量条目中的份数。
+        seen = {}
+        for e in sample:
+            if not isinstance(e, dict):
+                continue
+            value = e.get(key)
+            seen.setdefault(id(value), sys.getsizeof(value))
+        if not seen:
+            continue
+        distinct_ratio = len(seen) / len(sample)
+        avg_size = sum(seen.values()) / len(seen)
+        pooled += distinct_ratio * count * avg_size * _POOLED_HEAP_FACTOR
+
+    return int(fixed + pooled)
 
 
 class Snapshot:
