@@ -7,6 +7,7 @@ otherwise RAR stays read-only -- 7-Zip itself cannot create RAR archives.
 """
 from __future__ import annotations
 
+import codecs
 import glob
 import os
 import re
@@ -359,13 +360,8 @@ class Engine:
         cmd = [self.zz, "l", "-slt", entry]
         if password:
             cmd.insert(1, "-p" + password)
-        out = self._run_sync(cmd, timeout=120)
-        meta, entries = _parse_slt(out)
-        if len(entries) > MAX_LIST_ENTRIES:
-            raise EngineError(
-                f"归档条目数超过上限（{MAX_LIST_ENTRIES:,}），暂不支持")
-        needs_password = bool(re.search(
-            r"(Wrong password|Enter password|encrypted archive)", out, re.I))
+        # T5：边读边解析，不把整份 -slt 输出收进内存（见 _stream_slt）。
+        meta, entries, needs_password, out = _stream_slt(cmd, timeout=120)
         ftype = (meta.get("Type") or "").strip()
         # 7-Zip's macOS build cannot map the OEM code page used by Windows ZIPs,
         # so every high byte lands in the private-use area (U+EFD6 …).  Detect it
@@ -892,6 +888,47 @@ def _is_link_attributes(attrs: str) -> bool:
     return "L" in attrs.split()
 
 
+def _slt_entry(data: dict, pool: dict | None = None) -> dict:
+    """One -slt entry block -> the dict every consumer reads.
+
+    pool shares the string objects of the low-cardinality fields: a 200k-entry
+    snapshot has only a handful of distinct method / attributes / modified
+    values, so storing one copy each saves hundreds of kilobytes.  path and
+    crc are near-unique and stay out of the pool.
+    """
+    attrs = data.get("Attributes", "")
+    path = data.get("Path", "")
+    is_dir = (attrs.strip().startswith("D") or path.endswith("/")
+              or data.get("Folder") == "+")
+    try:
+        size = int(data.get("Size") or 0)
+    except ValueError:
+        size = 0
+    try:
+        packed = int(data.get("Packed Size") or 0)
+    except ValueError:
+        packed = 0
+    modified = (data.get("Modified") or "")[:19]
+    method = data.get("Method", "")
+    if pool is not None:
+        attrs = pool.setdefault(attrs, attrs)
+        modified = pool.setdefault(modified, modified)
+        method = pool.setdefault(method, method)
+    return {
+        "path": path,
+        "size": size,
+        "packed": packed,
+        "modified": modified,
+        "isDir": is_dir,
+        "encrypted": data.get("Encrypted") == "+",
+        "crc": data.get("CRC", ""),
+        "method": method,
+        # T04a: 7zz -slt 的 Unix 模式可能出现 "lrwxr-xr-x"（符号链接），
+        # 解压预检靠它拒绝含链接的归档。
+        "attributes": attrs,
+    }
+
+
 def _parse_slt(text: str) -> tuple[dict, list[dict]]:
     meta: dict = {}
     entries: list[dict] = []
@@ -904,34 +941,136 @@ def _parse_slt(text: str) -> tuple[dict, list[dict]]:
         if not data:
             continue
         if "Attributes" in data or "Folder" in data:
-            attrs = data.get("Attributes", "")
-            path = data.get("Path", "")
-            is_dir = (attrs.strip().startswith("D") or path.endswith("/")
-                      or data.get("Folder") == "+")
-            try:
-                size = int(data.get("Size") or 0)
-            except ValueError:
-                size = 0
-            try:
-                packed = int(data.get("Packed Size") or 0)
-            except ValueError:
-                packed = 0
-            entries.append({
-                "path": path,
-                "size": size,
-                "packed": packed,
-                "modified": (data.get("Modified") or "")[:19],
-                "isDir": is_dir,
-                "encrypted": data.get("Encrypted") == "+",
-                "crc": data.get("CRC", ""),
-                "method": data.get("Method", ""),
-                # T04a: 7zz -slt 的 Unix 模式可能出现 "lrwxr-xr-x"（符号链接），
-                # 解压预检靠它拒绝含链接的归档。
-                "attributes": data.get("Attributes", ""),
-            })
+            entries.append(_slt_entry(data))
         elif "Type" in data and not meta:
             meta = data
     return meta, entries
+
+
+# T5 内存：整份 -slt 输出不能先收下来再解析。实测 20 万条的输出约 59 MB 文本，
+# _run_sync 收字节块 + join + decode 三份副本就占 ~190 MiB，re.split 再造 20 万个
+# 块字符串 ~62 MiB，最后才轮到条目本身（保留态约 131 MiB）。峰值 301.6 MiB 里
+# 一多半是这些一次性中间量 —— 预算 MAX_SNAPSHOT_BYTES 对最大归档因此永远够不着。
+# 边读边切块、解析完即丢，峰值才等于保留量。
+_PW_RE = re.compile(r"(Wrong password|Enter password|encrypted archive)", re.I)
+_PW_OVERLAP = 64        # 最长标记 "encrypted archive" 的两倍，跨块也能命中
+_HINT_KEEP = 1 << 20    # 只留首尾各 1 MiB 给 _hint()；它只在「一条都没列出来」时用
+
+
+def _stream_slt(cmd, timeout=120) -> tuple[dict, list[dict], bool, str]:
+    """Run "7zz l -slt" and parse blocks as they arrive.
+
+    Returns (meta, entries, needs_password, text).  text is a bounded
+    head+tail sample of the log rather than the whole thing: its only consumer
+    is _hint() on the "listed nothing at all" error path, where the output is a
+    short error message.  The password markers are matched against the full
+    stream (with overlap), so needs_password is unchanged.
+    """
+    meta: dict = {}
+    entries: list[dict] = []
+    pool: dict = {}
+    total = 0
+    found_pw = False
+    overlap = ""
+    head: list[str] = []
+    head_len = 0
+    tail = ""
+    buf = ""
+    block: list[str] = []
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def close_block() -> None:
+        nonlocal meta
+        if not block:
+            return
+        data = {}
+        for line in "\n".join(block).splitlines():
+            if " = " in line:
+                k, v = line.split(" = ", 1)
+                data[k.strip()] = v.strip()
+        block.clear()
+        if not data:
+            return
+        if "Attributes" in data or "Folder" in data:
+            entries.append(_slt_entry(data, pool))
+            if len(entries) > MAX_LIST_ENTRIES:
+                raise EngineError(
+                    f"归档条目数超过上限（{MAX_LIST_ENTRIES:,}），暂不支持")
+        elif "Type" in data and not meta:
+            meta = data
+
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, env=ENV, bufsize=0)
+    selector = selectors.DefaultSelector()
+    try:
+        selector.register(p.stdout, selectors.EVENT_READ)
+        deadline = time.time() + timeout
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            if not selector.select(timeout=min(0.5, remaining)):
+                continue
+            chunk = os.read(p.stdout.fileno(), 1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_SYNC_BYTES:
+                raise EngineError(
+                    f"归档元数据超过上限（{MAX_SYNC_BYTES >> 20} MiB），已停止读取")
+            text = decoder.decode(chunk)
+            if not text:
+                continue
+            if not found_pw:
+                probe = overlap + text
+                if _PW_RE.search(probe):
+                    found_pw = True
+                overlap = probe[-_PW_OVERLAP:]
+            if head_len < _HINT_KEEP:
+                take = text[:_HINT_KEEP - head_len]
+                head.append(take)
+                head_len += len(take)
+            tail = (tail + text)[-_HINT_KEEP:]
+            buf += text
+            if "\n" not in buf:
+                continue
+            lines = buf.split("\n")
+            buf = lines.pop()
+            for line in lines:
+                if line.strip():
+                    block.append(line)
+                else:
+                    close_block()
+        buf += decoder.decode(b"", True)
+        if buf:
+            block.append(buf)
+        close_block()
+    finally:
+        try:
+            selector.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    p.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    p.wait(timeout=3)
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            p.stdout.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return meta, entries, found_pw, "".join(head) + tail
 
 
 def _type_label(ftype: str, path: str) -> str:

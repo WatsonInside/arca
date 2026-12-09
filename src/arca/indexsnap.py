@@ -22,7 +22,7 @@
     变化时建立新快照，旧快照不可跨上下文读取。
 
 复用范围与容量
-    快照有明确内存上限：字节预算为主（实测约 1.6 KB/条，条目数当不了内存量），
+    快照有明确内存上限：字节预算为主（实测约 0.48 KB/条，条目数当不了内存量），
     条目数与份数为辅；只保留完整构建成功的不可变快照。
 """
 from __future__ import annotations
@@ -35,10 +35,11 @@ import time
 
 # 内存上限（决策记录 §4「需有明确内存上限」）。
 #
-# 只按字节记账：实测 200,000 条的快照在本机占 314 MB（约 1.6 KB/条），条目数
+# 只按字节记账：实测 200,000 条的快照在本机占约 91 MiB（约 0.48 KB/条），条目数
 # 当不了内存量。早期按条目数给的 2,000,000 条上限既等于放行几个 GB，又在
 # 256 MiB 预算下永远触发不了 —— 留着只会让人误以为条数是有效约束，故已移除。
 # 单个快照超预算时保留它（否则 T5 对最大归档直接失效），但绝不同时留两份。
+# 列举改为流式解析后，最大归档已经落在预算之内，这条兜底只剩理论意义。
 MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
 MAX_SNAPSHOTS = 8
 # TTL：会话内长时间未访问即视为失效，避免陈旧快照长期占用内存。
@@ -107,15 +108,17 @@ def _entry_bytes(entry: dict) -> int:
 
 
 # 实测校准：200,000 条的快照在本机 getsizeof 口径约 683 B/条，而进程 RSS
-# 增量约 1,608 B/条（pymalloc 尺寸类 + 未归还的 arena）。不乘这个系数，预算
-# 就会把真实占用低估一半以上。
-_RSS_FACTOR = 2.4
+# 增量约 476 B/条（100,000 条约 543 B/条）。系数小于 1 是因为 _entry_bytes
+# 对每个条目的 method / attributes / modified 都按各自大小计数，而这些值在
+# 列举时已经池化成寥寥几个共享对象。取 0.8 而不是 0.70 的实测值，是为了让
+# 预算在最大归档上略偏保守：200,000 条估 104 MiB，实测 91 MiB。
+_RSS_FACTOR = 0.8
 
 
 def estimate_bytes(entries) -> int:
     """Sampling estimate of the retained footprint.  Measuring all 200k entries
     would cost more than the budget it protects, so up to 256 evenly spaced
-    entries are measured and scaled to the RSS figure above."""
+    entries are measured and scaled by _RSS_FACTOR."""
     count = len(entries)
     if not count:
         return sys.getsizeof(entries)
