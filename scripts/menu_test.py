@@ -6,6 +6,7 @@ Run with the project venv against a headless instance:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import shutil
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from unittest.mock import Mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
@@ -31,6 +33,45 @@ DEMO = os.path.join(str(_build_dir()), "menu-demo")
 def check(name, cond, detail=""):
     (PASS if cond else FAIL).append(name)
     print(("  ok    " if cond else "  FAIL  ") + name + (f"   [{detail}]" if detail else ""))
+
+
+def native_settings_action():
+    """Exercise the actual menu builder/selector without importing AppKit in -S."""
+    path = os.path.join(ROOT, 'src', 'arca', 'app.py')
+    with open(path, encoding='utf-8') as source:
+        tree = ast.parse(source.read(), path)
+    defs = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+            and n.name in ('_item', 'build_menu', 'eval_js')]
+    delegate = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'ArcaDelegate')
+    action = next(n for n in delegate.body if isinstance(n, ast.FunctionDef)
+                  and n.name == 'openArcaSettings_')
+    scope = dict(NSApp=Mock(), NSMenu=Mock(), NSMenuItem=Mock(), objc=Mock())
+    scope['objc'].IBAction = lambda f: f
+    settings = Mock()
+    create = scope['NSMenuItem'].alloc.return_value.initWithTitle_action_keyEquivalent_
+    create.side_effect = lambda title, *_: settings if title == '设置…' else Mock()
+    exec(compile(ast.Module(body=defs + [action], type_ignores=[]), path, 'exec'), scope)
+    target = Mock()
+    scope['build_menu']('Arca', target)
+    calls = create.call_args_list
+    settings.setTarget_.assert_called_once_with(target)
+    settings.setKeyEquivalentModifierMask_.assert_called_once_with(1 << 20)
+    scope['NSMenu'].alloc.return_value.init.return_value.addItem_.assert_any_call(settings)
+    check('原生设置快捷键唯一', [c.args for c in calls if c.args[2] == ','] ==
+          [('设置…', 'openArcaSettings:', ',')])
+    check('编辑菜单保留文本响应链', {(c.args[1], c.args[2]) for c in calls} >=
+          {('selectAll:', 'a'), ('copy:', 'c'), ('cut:', 'x'), ('paste:', 'v'), ('undo:', 'z')})
+    win = target.ctx.window
+    win.attachedSheet.return_value = None
+    win.isMiniaturized.return_value = False
+    scope[action.name](target, None)
+    dispatch = target.ctx.web.evaluateJavaScript_completionHandler_
+    dispatch.assert_called_once()
+    js = dispatch.call_args.args[0]
+    win.attachedSheet.return_value = Mock()
+    scope[action.name](target, None)
+    check('原生面板阻止重复调度设置', dispatch.call_count == 1)
+    return js
 
 
 # A session-wide HTTP proxy would swallow loopback calls; talk to the app direct.
@@ -143,8 +184,10 @@ class UI:
         out = self.ws.call("Runtime.evaluate", {
             "expression": expr, "returnByValue": True, "awaitPromise": True})
         if out.get("exceptionDetails"):
-            raise RuntimeError(out["exceptionDetails"].get("text")
-                               or json.dumps(out["exceptionDetails"])[:300])
+            details = out["exceptionDetails"]
+            desc = (details.get("exception") or {}).get("description")
+            raise RuntimeError(desc or details.get("text")
+                               or json.dumps(details)[:300])
         return out.get("result", {}).get("value")
 
     def menu(self):
@@ -514,7 +557,7 @@ def _run(profile, state):
             ui.right_click(cell["cx"], cell["cy"])
             er = ui.menu()
             check("归档条目右键菜单", bool(er) and all(k in er["labels"] for k in
-                                                ["拷贝条目名称", "解压到…", "仅校验"]),
+                                                ["拷贝条目名称", "解压到…", "校验整个归档"]),
                   str(er["labels"]) if er else "无菜单")
             ui.js("window.ArcaMenu.close()")
         else:
@@ -1094,9 +1137,21 @@ def _run(profile, state):
         # preferences, so its rows must render from /api/integration even in a
         # source-tree run (where every button degrades to disabled, never to a
         # silent no-op).
-        ui.js("document.querySelector('#btn-settings').click()")
+        native_js = native_settings_action()
+        # Both routes may arrive before the first asynchronous settings read.
+        native_clicks = ui.js("""(() => {
+          const button = document.querySelector('#btn-settings');
+          let clicks = 0;
+          const count = () => clicks++;
+          button.addEventListener('click', count);
+          try { %s } finally { button.removeEventListener('click', count); }
+          document.dispatchEvent(new KeyboardEvent('keydown',
+            {key:',', metaKey:true, bubbles:true, cancelable:true}));
+          return clicks;
+        })()""" % native_js)
+        check("原生设置只分发一次按钮点击", native_clicks == 1)
         time.sleep(0.6)
-        check("设置面板打开", ui.js("!!document.querySelector('.sheet')"))
+        check("设置面板只打开一次", ui.js("document.querySelectorAll('.sheet').length === 1"))
         # UI-A11Y-001: the sheet-head “×” is icon-only, so its accessible name
         # has to come from aria-label/title; without one, assistive technology
         # only sees an unnamed AXButton.

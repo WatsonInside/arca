@@ -1,0 +1,7 @@
+# PyObjC lock for macOS / CPython 3.13. Keep the bridge and wrappers in sync.
+pyobjc-core==12.2.2
+pyobjc-framework-Cocoa==12.2.2
+pyobjc-framework-WebKit==12.2.2
+pyobjc-framework-Security==12.2.2
+pyobjc-framework-LocalAuthentication==12.2.2
+pyobjc-framework-UniformTypeIdentifiers==12.2.2

@@ -12,6 +12,8 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
+from subprocess import CompletedProcess, TimeoutExpired
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -76,6 +78,9 @@ def make_summary(root: pathlib.Path, head: str, *, clean=True, result="PASS",
 
 
 class ReleaseCheckTests(unittest.TestCase):
+    signature = (b"Identifier=com.arca.archive\nAuthority=Developer ID Application: Test (TESTTEAM01)\n"
+                 b"TeamIdentifier=TESTTEAM01\nCodeDirectory v=20500 size=700 flags=0x10000(runtime)\n")
+
     def setUp(self):
         self.root = _tmp_root()
         self.addCleanup(lambda: __import__("shutil").rmtree(self.root, ignore_errors=True))
@@ -153,6 +158,63 @@ class ReleaseCheckTests(unittest.TestCase):
         results = rc.collect(app, dist, summary, self.head)
         failing = [r for r in results if r["status"] == "FAIL"]
         self.assertEqual(failing, [], failing)
+        self.assertNotIn("developer-id", [r["name"] for r in results])
+
+    def test_distribution_rejects_adhoc_or_wrong_identity_before_trust_checks(self):
+        for data in (b"Signature=adhoc\nTeamIdentifier=not set", self.signature.replace(b"runtime", b"none"),
+                     self.signature.replace(b"TESTTEAM01", b"OTHERTM001"),
+                     self.signature.replace(b"com.arca.archive", b"com.other.app")):
+            with self.subTest(data=data), patch.object(rc, "_run", return_value=CompletedProcess([], 0, data)) as run:
+                checks = rc.check_distribution(self.root, "TESTTEAM01")
+                self.assertIn("FAIL", [c["status"] for c in checks])
+                self.assertEqual(run.call_count, 1)
+
+    def test_distribution_requires_both_ticket_and_notarized_assessment(self):
+        info = CompletedProcess([], 0, self.signature)
+        ok = CompletedProcess([], 0, b"source=Notarized Developer ID\n")
+        for ticket, assessment, expected in (
+                (ok, ok, ["PASS", "PASS"]),
+                (CompletedProcess([], 1, b"no ticket"), ok, ["FAIL", "PASS"]),
+                (ok, CompletedProcess([], 0, b"accepted"), ["PASS", "FAIL"]),
+                (FileNotFoundError(), TimeoutExpired("spctl", 60), ["FAIL", "FAIL"])):
+            with patch.object(rc, "_run", side_effect=[info, ticket, assessment]) as run:
+                checks = rc.check_distribution(self.root, "TESTTEAM01")
+                self.assertEqual([c["status"] for c in checks], ["PASS", "PASS", *expected])
+                self.assertEqual([c.args[0][0] for c in run.call_args_list], ["codesign", "xcrun", "spctl"])
+
+    def test_distribution_implies_integrity_even_if_tools_unavailable(self):
+        with patch.object(rc, "_run", side_effect=FileNotFoundError()):
+            self.assertEqual(rc.check_signature(self.root)[0]["status"], "WARN")
+            checks = rc.collect(make_app(self.root), make_dist(self.root, util.APP_VERSION),
+                                make_summary(self.root, self.head), self.head, distribution_team="TESTTEAM01")
+        status = {c["name"]: c["status"] for c in checks}
+        for key in ("developer-id", "app-resources", "codesign-verify"):
+            self.assertEqual(status[key], "FAIL")
+
+    def test_resource_mismatch_and_fingerprints(self):
+        app = make_app(self.root)
+        res = app / "Contents/Resources"
+        for path in ("python/bin/python3.13", "python/lib/libpython3.13.dylib",
+                     "app/vendor/7zz", "app/vendor/zstd", "app/vendor/par2"):
+            (res / path).parent.mkdir(parents=True, exist_ok=True)
+            (res / path).write_bytes(b"binary")
+        for base in (self.root / "src", res / "app"):
+            (base / "arca").mkdir(parents=True)
+            (base / "main.py").write_bytes(b"main")
+            (base / "arca/file.py").write_bytes(b"ok")
+        result = rc.check_resources(app, self.root)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["sha256"]["app/vendor/7zz"], hashlib.sha256(b"binary").hexdigest())
+        (res / "app/arca/file.py").write_bytes(b"old")
+        self.assertEqual(rc.check_resources(app, self.root)["status"], "FAIL")
+
+    def test_build_inputs_pinned(self):
+        pins = dict(line.split("==") for line in (ROOT / "requirements-build.txt").read_text().splitlines()
+                    if line and not line.startswith("#"))
+        self.assertRegex((ROOT / ".python-version").read_text().strip(), r"^3\.13\.\d+$")
+        self.assertRegex(pins["pyobjc-core"], r"^\d+\.\d+(?:\.\d+)?$")
+        for framework in ("Cocoa", "WebKit", "Security", "LocalAuthentication", "UniformTypeIdentifiers"):
+            self.assertEqual(pins["pyobjc-framework-" + framework], pins["pyobjc-core"])
 
 
 if __name__ == "__main__":

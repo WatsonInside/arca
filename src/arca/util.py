@@ -14,7 +14,7 @@ import tempfile
 import unicodedata
 
 APP_NAME = "Arca"
-APP_VERSION = "1.2.9"
+APP_VERSION = "1.3.0"
 BUNDLE_ID = "com.arca.archive"
 
 UNITS = ("B", "KB", "MB", "GB", "TB")
@@ -41,10 +41,189 @@ def friendly_error(exc) -> str:
             errno.EMFILE: "打开的文件太多，请稍后再试",
             errno.ENOTDIR: "目标路径里有一段不是文件夹",
             errno.EISDIR: "目标是一个文件夹，不能当作文件写入",
+            errno.EEXIST: "目标位置已有同名文件：请更换位置或使用新的文件夹名称",
         }
         if code in table:
             return table[code]
     return ""
+
+
+# Stable, UI-facing error codes.  The web page maps these to a Chinese cause
+# and a recovery action without having to pattern-match on the wording, while
+# the human-readable message stays useful on its own for logs and older
+# clients.  ``EngineError``, job results and HTTP error bodies all reuse them.
+DEST_TYPE_MESSAGE = (
+    "无法创建解压目录。目标位置已有同名文件，请选择其他位置，"
+    "或使用新的文件夹名称。"
+)
+
+ERROR_RECOVERY = {
+    "permission": "请选择有写入权限的位置，或在「显示简介」里放开这个文件夹的权限。",
+    "read_only": "目标磁盘是只读的，请换一个可写入的位置。",
+    "no_space": "请释放磁盘空间，或换一个磁盘后再试。",
+    "quota": "请清理磁盘配额，或换一个位置后再试。",
+    "path_missing": "请确认来源和目标位置仍然存在；如使用外置磁盘，请重新连接后再试。",
+    "not_dir": "请更换保存位置，或先手动处理挡住路径的同名文件。",
+    "is_dir": "请更换保存位置，或先手动处理同名文件夹。",
+    "exists": "请选择合并、新建副本，或取消。",
+    "name_too_long": "请缩短文件或文件夹名称后重试。",
+    "too_many_files": "请关闭部分文件后重试。",
+    "dest_type": "请更换解压位置、另建文件夹，或先手动处理同名文件。",
+    "dest_changed": "请确认目标位置后重试；不会删除或覆盖你新放入的内容。",
+    "dest_uncreatable": "请更换保存位置，或先在 Finder 中手动创建目标文件夹后重试。",
+    "type_conflict": "请更换解压位置、另建文件夹，或先手动处理冲突文件后重试。",
+    "task_failed": "请查看技术详情；如仍失败，可更换保存位置或重新选择压缩包后重试。",
+    "engine_error": "请查看技术详情；可尝试更换解压位置或重新选择压缩包后重试。",
+    "cancelled": "",
+}
+
+
+def recovery_for(code: str) -> str:
+    return ERROR_RECOVERY.get(code or "", "")
+
+
+def path_kind(path: str) -> str:
+    """Classify a destination path without mistaking a file for a folder.
+
+    Returns "dir" for an existing directory (including a symlink to one),
+    "file" for any other existing entry (regular file, symlink to a file, or a
+    broken link), and "missing" when nothing is there.
+    """
+    if not path:
+        return "missing"
+    if os.path.isdir(path):
+        return "dir"
+    if os.path.lexists(path):
+        return "file"
+    return "missing"
+
+
+def directory_identity(path):
+    import stat
+    st = os.stat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise NotADirectoryError(path)
+    return st.st_dev, st.st_ino
+
+
+def error_code(exc) -> str:
+    """Map an OSError (or a plain exception) to a stable error code."""
+    import errno
+    if isinstance(exc, PermissionError):
+        return "permission"
+    if isinstance(exc, FileNotFoundError):
+        return "path_missing"
+    if isinstance(exc, NotADirectoryError):
+        return "not_dir"
+    if isinstance(exc, IsADirectoryError):
+        return "is_dir"
+    if isinstance(exc, FileExistsError):
+        return "exists"
+    if isinstance(exc, OSError):
+        return {
+            errno.EACCES: "permission",
+            errno.EPERM: "permission",
+            errno.EROFS: "read_only",
+            errno.ENOSPC: "no_space",
+            errno.EDQUOT: "quota",
+            errno.ENOENT: "path_missing",
+            errno.ENOTDIR: "not_dir",
+            errno.EISDIR: "is_dir",
+            errno.EEXIST: "exists",
+            errno.ENAMETOOLONG: "name_too_long",
+            errno.EMFILE: "too_many_files",
+        }.get(exc.errno, "")
+    return ""
+
+
+def dest_type_error(target: str, role: str = "target") -> dict:
+    """Structured error for a regular file occupying a folder destination."""
+    name = os.path.basename(target.rstrip(os.sep)) or target
+    if role == "root":
+        message = DEST_TYPE_MESSAGE
+        recovery = "请选择其他位置，或使用新的文件夹名称。"
+    else:
+        message = (
+            f"无法创建文件夹「{name}」：目标位置已有同名文件，"
+            "解压需要在这里创建文件夹。"
+        )
+        recovery = "请更换解压位置、另建文件夹，或先手动处理同名文件。"
+    return {
+        "code": "dest_type",
+        "message": message,
+        "recovery": recovery,
+        "target": target,
+        "detail": "",
+    }
+
+
+def dest_changed_error(target: str, reason: str = "target_missing") -> dict:
+    """Structured error for a destination that moved between check and run."""
+    if reason == "replaced":
+        message = "目标目录已发生变化：原位置的文件夹已被替换。"
+        recovery = "请重新确认解压位置后再试。"
+    elif reason == "root_missing":
+        message = "目标目录已发生变化：原保存位置已不存在。"
+        recovery = (
+            "请确认目标位置仍然存在（如使用外置磁盘，请重新连接），"
+            "或更换保存位置后重试。"
+        )
+    elif reason == "target_appeared":
+        message = "目标目录已发生变化：开始解压前，目标位置出现了同名文件夹。"
+        recovery = "请确认目标位置后重试；不会删除或覆盖你新放入的内容。"
+    else:
+        message = "目标目录已发生变化：原目标文件夹已不存在。"
+        recovery = "请确认目标位置后重试；不会删除或覆盖你新放入的内容。"
+    return {
+        "code": "dest_changed",
+        "message": message,
+        "recovery": recovery,
+        "target": target,
+        "detail": "",
+    }
+
+
+def os_error_info(exc, *, target: str = "", creating: bool = False) -> dict:
+    """Turn an OS-level failure into a Chinese cause plus recovery step."""
+    code = error_code(exc)
+    if code == "permission":
+        message = ("没有写入权限：无法创建解压目录。" if creating
+                   else "没有写入权限：无法写入目标位置。")
+    elif code == "read_only":
+        message = ("目标磁盘是只读的，无法创建解压目录。" if creating
+                   else "目标磁盘是只读的，无法写入文件。")
+    elif code == "no_space":
+        message = "磁盘空间不足：无法继续写入。"
+    elif code == "quota":
+        message = "磁盘配额已满，无法继续写入。"
+    elif code == "path_missing":
+        message = ("目标位置已不存在：找不到需要的文件夹。" if creating
+                   else "目标路径已不存在：文件可能已被移动或删除。")
+    elif code == "not_dir":
+        # A path component that is not a directory is usually a regular file
+        # sitting where the archive needs a folder.
+        code = "dest_type"
+        message = "无法创建解压目录：目标路径里有一段不是文件夹。"
+    elif code == "is_dir":
+        message = "目标是一个文件夹，不能当作文件写入。"
+    elif code == "exists":
+        code = "dest_type" if creating else "exists"
+        message = (DEST_TYPE_MESSAGE if creating else "目标位置已有同名文件。")
+    elif code == "name_too_long":
+        message = "文件名或路径太长，超出了系统限制。"
+    elif code == "too_many_files":
+        message = "打开的文件太多，请稍后再试。"
+    else:
+        code = "dest_uncreatable" if creating else "task_failed"
+        message = "无法创建输出目录。" if creating else "任务失败，未能确定具体原因。"
+    recovery = recovery_for(code) or recovery_for("dest_uncreatable")
+    return {
+        "code": code,
+        "message": message,
+        "recovery": recovery,
+        "target": target,
+        "detail": f"{type(exc).__name__}: {exc}"[:400],
+    }
 
 
 def human_size(n) -> str:

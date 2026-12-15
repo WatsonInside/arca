@@ -27,6 +27,8 @@
   --accent-2: #8b5cf6;
   --accent-soft: rgba(91, 91, 246, 0.1);
   --accent-ink: #ffffff;
+  --btn-1: #5858ef;
+  --btn-2: #4c4ce6;
   --ok: #10a35a;
   --warn: #c2740a;
   --err: #dc3545;
@@ -74,6 +76,8 @@
   --accent: #7d7dff;
   --accent-2: #a78bfa;
   --accent-soft: rgba(125, 125, 255, 0.14);
+  --btn-1: #5a5af3;
+  --btn-2: #4a4ae0;
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 30px -22px rgba(0, 0, 0, 0.9);
   --shadow-2: 0 30px 80px -30px rgba(0, 0, 0, 0.9), 0 2px 8px rgba(0, 0, 0, 0.4);
 }
@@ -352,11 +356,14 @@ svg { stroke-width: 1.8; }
 .card-head .spacer { flex: 1; }
 .card-body { padding: 14px 16px; }
 .card-foot {
-  display: flex; align-items: center; gap: 10px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
   padding: 10px 14px;
   border-top: 1px solid var(--line);
   background: linear-gradient(var(--surface-2), var(--surface));
 }
+#x-more { flex: 1 1 200px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#x-show-all, #x-packed-toggle, #x-ratio, #x-entries-cancel { flex: none; white-space: nowrap; }
+#x-ratio { margin-left: auto; }
 
 /* ----------------------------------------------------------------- dropzone */
 .drop {
@@ -417,7 +424,7 @@ svg { stroke-width: 1.8; }
 .btn.primary {
   height: 36px; padding: 0 20px;
   color: var(--accent-ink);
-  background: linear-gradient(180deg, #6c6cf9, var(--accent));
+  background: linear-gradient(180deg, var(--btn-1), var(--btn-2));
   box-shadow: 0 8px 22px -10px rgba(91, 91, 246, 0.95), var(--shadow-press);
   font-weight: 600;
 }
@@ -694,7 +701,7 @@ input[type="range"]::-webkit-slider-thumb:active { transform: scale(1.12); curso
 .hint-btn:hover { color: var(--ink); border-color: var(--ink-4); }
 .hint-btn[aria-expanded="true"] {
   color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  border-color: var(--accent);
   background: var(--accent-soft);
 }
 .opt-note {
@@ -726,7 +733,7 @@ input[type="range"]::-webkit-slider-thumb:active { transform: scale(1.12); curso
   padding: 9px 9px 9px 16px;
   border: 1px solid var(--line-2);
   border-radius: 14px;
-  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  background: var(--surface);
   backdrop-filter: blur(28px) saturate(180%);
   -webkit-backdrop-filter: blur(28px) saturate(180%);
   box-shadow: 0 18px 44px -28px rgba(16, 18, 34, 0.6), 0 1px 0 rgba(255, 255, 255, 0.45) inset;
@@ -750,6 +757,55 @@ input[type="range"]::-webkit-slider-thumb:active { transform: scale(1.12); curso
 
 /* -------------------------------------------------------------------- table */
 .table-wrap { max-height: 300px; overflow: auto; }
+/* Keep actions in flow. Only the archive card shrinks; its list takes the
+   remaining height. Very small viewports can scroll rather than clip controls. */
+#view-extract:not(.is-empty) { height: 100%; padding-bottom: 0; }
+#x-panel { display: flex; flex-direction: column; gap: 8px; flex: 1 0 0; min-height: 0; }
+#x-panel > * { flex: none; }
+#x-panel > .archive-card {
+  display: grid; grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto auto minmax(98px, auto) auto;
+  flex: 0 1 auto; min-height: 140px; overflow: auto;
+}
+#x-table-wrap { grid-row: 4; min-height: 0; max-height: none; }
+#x-table-foot { grid-row: 5; padding-block: 5px; }
+/* Keep column controls, but size a single status row to its content. */
+#x-panel.directory-unavailable > .archive-card {
+  grid-template-rows: repeat(5, auto);
+  flex: none;
+}
+#x-panel.directory-unavailable #x-table td[colspan] { padding-block: 10px !important; }
+#x-error-text { min-width: 0; overflow-wrap: anywhere; }
+#x-more { flex-basis: 120px; }
+#x-panel > .actionbar { position: static; }
+#x-panel .card-head { padding-block: 6px; flex-wrap: wrap; }
+#x-name, #x-path { min-width: 0; overflow-wrap: anywhere; }
+#x-panel .meta-cell {
+  display: flex; align-items: baseline; gap: 8px; padding: 5px 12px; flex-wrap: wrap;
+}
+#x-panel .meta-cell b { margin: 0; font-size: 13px; }
+#x-panel .card-body { padding-block: 4px; display: flex; flex-wrap: wrap; column-gap: 12px; }
+#x-panel .opt-row { min-height: 0; padding: 4px 0; gap: 8px; border: none; flex: 1 1 295px; }
+#x-panel .opt-row > label { width: auto; }
+#x-panel #x-pw-row { flex-basis: 100%; }
+#x-panel .opt-field { gap: 4px 8px; }
+#x-over-hint { flex: 1 1 75px; }
+#x-dest { flex: 1 1 90px; min-width: 0; }
+/* At high page zoom use the side margins before wrapping the footer tools. */
+@media (max-width: 850px) {
+  .stage:has(#view-extract.is-active:not(.is-empty)) :is(.topbar, .scroll) {
+    padding-inline: 12px;
+  }
+  #x-table-foot { padding-inline: 8px; column-gap: 6px; }
+  #x-panel.directory-unavailable { gap: 4px; }
+  #x-error { padding-block: 6px; }
+  #x-panel .meta-cell { padding-inline: 6px; gap: 4px; }
+  #x-panel .card-head { gap: 4px; padding: 4px 8px; }
+}
+.stage:has(#view-extract.is-active:not(.is-empty)) .topbar { padding-block: 14px 4px; }
+.stage:has(#view-extract.is-active:not(.is-empty)) .topbar > div:first-child {
+  display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap;
+}
 table.entries { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 table.entries thead th {
   position: sticky; top: 0; z-index: 1;
@@ -775,19 +831,55 @@ table.entries td.name {
 }
 table.entries td.num { text-align: right; font-variant-numeric: tabular-nums; }
 table.entries .dir { color: var(--accent); }
+/* 窗口渲染：固定 32px 行高，spacer 只撑高度、不参与任何交互。 */
+table.entries tbody tr[data-entry] { height: 32px; }
+table.entries tbody tr.virtual-spacer td,
+table.entries tbody tr.virtual-spacer:hover td {
+  padding: 0; border: 0; background: transparent;
+}
 table.entries thead th.selcol,
 table.entries tbody td.selcol { width: 30px; padding-right: 0; }
 table.entries.no-sel thead th.selcol,
 table.entries.no-sel tbody td.selcol { display: none; }
-table.entries tbody tr.is-selected td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+/* 可选“压缩后大小”列默认隐藏；开启只影响展示，选择与请求语义不变。 */
+table.entries:not(.show-packed) thead th.packedcol,
+table.entries:not(.show-packed) tbody td.packedcol { display: none; }
+table.entries thead th.packedcol,
+table.entries tbody td.packedcol { text-align: right; font-variant-numeric: tabular-nums; }
+table.entries tbody tr.is-selected td { background: var(--accent-soft); }
 table.entries tbody tr.is-selected td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
+/* Row focus ring: WebKit clips a <tr> outline to a single edge (and clips the
+   first/last row entirely at the scrolling table edge), so draw the ring as an
+   inset box-shadow on the row's cells instead. T-01/U-02 need a complete,
+   visible ring on every focusable row, including selected and edge rows. */
+table.entries tbody tr[data-entry]:focus-visible { outline: none; }
+table.entries tbody tr[data-entry]:focus-visible td {
+  box-shadow: inset 0 2px 0 0 var(--accent), inset 0 -2px 0 0 var(--accent);
+}
+table.entries tbody tr[data-entry]:focus-visible td:first-child {
+  box-shadow: inset 2px 0 0 0 var(--accent), inset 0 2px 0 0 var(--accent), inset 0 -2px 0 0 var(--accent);
+}
+table.entries tbody tr[data-entry]:focus-visible td:last-child {
+  box-shadow: inset -2px 0 0 0 var(--accent), inset 0 2px 0 0 var(--accent), inset 0 -2px 0 0 var(--accent);
+}
 .row-sel {
   width: 13px; height: 13px; margin: 0; padding: 0;
   accent-color: var(--accent); cursor: pointer; vertical-align: -2px;
 }
-.sel-tools { display: flex; align-items: center; gap: 6px; }
-.sel-tools .btn { padding: 2px 8px; font-size: 11px; }
+.sel-tools { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: nowrap; }
+.sel-tools .btn { padding: 4px 9px; font-size: 11.5px; min-height: 24px; white-space: nowrap; }
 .lock-ic { width: 11px; height: 11px; vertical-align: -1px; }
+/* 临时搜索行：只在完整列表可用时出现，平铺结果不改变列表语义。 */
+.search-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 16px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+}
+.search-box { display: flex; align-items: center; gap: 6px; flex: 1; max-width: 420px; min-width: 0; }
+.search-ic { width: 13px; height: 13px; color: var(--ink-3); flex: none; }
+.search-input { flex: 1; min-width: 0; height: 26px; padding: 0 8px; font-size: 12px; }
+#x-filter-count { margin-left: auto; text-align: right; }
 
 /* --------------------------------------------------------------------- meta */
 .meta-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: var(--line); }
@@ -891,7 +983,7 @@ table.entries tbody tr.is-selected td:first-child { box-shadow: inset 2px 0 0 va
 /* --------------------------------------------------------------------- toast */
 .toasts {
   position: fixed;
-  right: 26px; top: 46px;
+  right: 26px; top: 76px;
   display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
   z-index: var(--z-toast);
   pointer-events: none;
@@ -900,7 +992,7 @@ table.entries tbody tr.is-selected td:first-child { box-shadow: inset 2px 0 0 va
   display: flex; align-items: center; gap: 9px;
   padding: 9px 14px 9px 11px;
   border-radius: 11px;
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  background: var(--surface);
   backdrop-filter: blur(24px) saturate(180%);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
   border: 1px solid var(--line-2);
@@ -909,13 +1001,21 @@ table.entries tbody tr.is-selected td:first-child { box-shadow: inset 2px 0 0 va
   color: var(--ink);
   animation: toast-in 260ms var(--ease-out);
   pointer-events: auto;
-  max-width: 460px;
+  max-width: min(460px, calc(100vw - 32px));
 }
 .toast.out { animation: toast-out var(--t-2) var(--ease-out) forwards; }
 .toast .ic { width: 17px; height: 17px; flex: none; }
 .toast.ok .ic { color: var(--ok); }
 .toast.err .ic { color: var(--err); }
 .toast.info .ic { color: var(--accent); }
+.toast-text { min-width: 0; overflow-wrap: anywhere; }
+.toast-task {
+  flex: none; padding: 4px 8px; border-radius: 6px;
+  font-weight: 600; color: var(--ink); background: var(--accent-soft);
+}
+.toast-task:hover { text-decoration: underline; }
+body:has(.sheet-back) .toast-task { display: none; }
+.job[tabindex="-1"]:focus { background: var(--accent-soft); outline-offset: -3px; }
 @keyframes toast-in { from { opacity: 0; transform: translateX(14px) scale(0.97); } }
 @keyframes toast-out { to { opacity: 0; transform: translateX(10px) scale(0.98); } }
 
@@ -1020,6 +1120,14 @@ table.entries tbody tr.is-selected td:first-child { box-shadow: inset 2px 0 0 va
   overflow-wrap: anywhere;
 }
 .sheet-ask .sheet-foot { justify-content: flex-end; }
+
+.batch-sheet ul {
+  margin: 2px 0 6px; padding: 4px 10px; max-height: 23vh; overflow-y: auto;
+  border: 1px solid var(--line-2); border-radius: 8px; list-style: none;
+}
+.batch-sheet li { padding: 4px 0; font-size: 13px; overflow-wrap: anywhere; }
+.batch-sheet small { display: block; font-size: 11px; color: var(--ink-3); overflow-wrap: anywhere; }
+.batch-sheet .select { width: auto; }
 
 .sheet-foot {
   display: flex; align-items: center; justify-content: flex-end; gap: 8px;
@@ -1133,11 +1241,21 @@ table.entries tbody tr.is-selected td:first-child { box-shadow: inset 2px 0 0 va
   display: flex; flex-direction: column; align-items: center; gap: 6px;
   padding: 22px 34px;
   border-radius: 16px;
-  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  background: var(--surface);
   box-shadow: var(--shadow-2);
   border: 1px solid var(--line-2);
 }
 .drag-card svg { width: 30px; height: 30px; color: var(--accent); stroke-width: 1.45; }
+
+/* With var(), unsupported color functions can invalidate a declaration only
+   at computed-value time. Guard the enhancement, not just its fallback. */
+@supports (color: color-mix(in srgb, black 50%, transparent)) {
+  .hint-btn[aria-expanded="true"] { border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
+  .actionbar { background: color-mix(in srgb, var(--surface) 84%, transparent); }
+  table.entries tbody tr.is-selected td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+  .toast { background: color-mix(in srgb, var(--surface) 88%, transparent); }
+  .drag-card { background: color-mix(in srgb, var(--surface) 92%, transparent); }
+}
 .drag-card b { font-size: 14.5px; }
 .drag-card span { font-size: 12px; color: var(--ink-3); }
 
@@ -1298,6 +1416,7 @@ table.entries tbody tr.is-selected td:first-child { box-shadow: inset 2px 0 0 va
     transform: none !important;
   }
   .adv-body.is-open { animation: none; }
+  .bar.indet i { animation: none; }
 }
 
 /* Press feedback: one shared recipe instead of per-component guesswork.

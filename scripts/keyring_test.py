@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -133,14 +134,104 @@ class KeyringTests(unittest.TestCase):
         self.assertNotIn(self.secret, json.dumps(response))
         self.assertFalse(self.index.exists())
 
-    def test_api_explicit_opt_in_before_submit(self):
+    def test_api_explicit_opt_in_deferred(self):
         handler = self.handler()
-        handler.ctx.manager.submit.side_effect = lambda *args: self.assertTrue(self.index.exists())
+        handler.ctx.requests = {}
         with patch.object(jobs, "make_test_task", return_value=Mock()):
             response = handler._test({"path": self.path, "password": self.secret, "remember": True})
-        self.assertTrue(response["passwordRemembered"])
+        self.assertFalse(self.index.exists())
+        self.assertFalse(response["passwordRemembered"])
+        self.assertNotIn("remember", handler.ctx.requests[response['job']['id']]['body'])
         self.assertFalse(response["savedPasswordUsed"])
         self.assertNotIn(self.secret, json.dumps(response))
+
+    def test_worker_save_only_after_success(self):
+        handler = self.handler()
+        ctx = handler.ctx
+        ctx.inspect_lock, ctx.inspect_cache = threading.Lock(), {}
+        handler._inspect_archive_locked = Mock(return_value={"type": "7z"})
+        Path(self.path).touch()
+        with patch.object(jobs.archtxn, 'recover_pending'):
+            manager = ctx.manager = jobs.JobManager(ctx.engine, {"suppressSound": True})
+        for action in ('extract', 'test'):
+            for outcome in ('error', 'cancelled', 'clear', 'done', 'retry', 'expired'):
+                with self.subTest(action=action, outcome=outcome):
+                    gate, entered = threading.Event(), threading.Event()
+                    def task(job):
+                        entered.set()
+                        if not gate.wait(5):
+                            raise RuntimeError('test timed out')
+                        if outcome == 'error':
+                            raise RuntimeError('engine failure')
+                    self.run.reset_mock()
+                    with patch.object(jobs, 'make_' + action + '_task', return_value=task):
+                        response = getattr(handler, '_' + action)({
+                            'path': self.path, 'password': self.secret, 'remember': True})
+                    job = manager.get(response['job']['id'])
+                    self.assertTrue(entered.wait(3))
+                    self.run.assert_not_called()
+                    if outcome == 'cancelled':
+                        with patch.object(jobs.procs, 'terminate_job'):
+                            self.assertTrue(manager.cancel(job.id))
+                    if outcome == 'clear':
+                        self.assertTrue(self.saved.clear_all())
+                        self.run.reset_mock()
+                    fail = outcome in ('retry', 'expired')
+                    self.run.side_effect = RuntimeError(self.secret) if fail else None
+                    gate.set()
+                    with manager._cv:
+                        self.assertTrue(manager._cv.wait_for(lambda: job.id not in manager._buckets, 3))
+                    expected = outcome if outcome in ('cancelled', 'error') else 'done'
+                    self.assertEqual(job.status, expected)
+                    self.assertEqual(job.passwordSaveFailed, fail)
+                    self.assertEqual(job.passwordRemembered, outcome == 'done')
+                    self.assertEqual(self.run.call_count, int(fail or outcome == 'done'))
+                    self.assertNotIn(self.secret, json.dumps(job.to_dict(), ensure_ascii=False))
+                    if fail:
+                        self.run.side_effect = None
+                        if outcome == 'expired':
+                            self.saved.clear_all()
+                            self.run.reset_mock()
+                            self.assertIsNone(job.save_password(retry=True))
+                            self.run.assert_not_called()
+                        else:
+                            self.assertTrue(job.save_password(retry=True))
+                            self.assertTrue(job.passwordRemembered)
+                            self.assertIsNone(job.save_password(retry=True))
+                        self.assertFalse(job.passwordSaveFailed)
+        self.assertTrue(manager.shutdown()['ok'])
+
+    def test_old_completion_does_not_overwrite_newer_success(self):
+        old = self.saved.defer(self.path, 'older', {})
+        new = self.saved.defer(self.path, 'newer', {})
+        self.assertTrue(new())
+        self.assertIsNone(old())
+        self.run.assert_called_once()
+
+    def test_save_is_past_cancel_point_and_does_not_lock_queue(self):
+        with patch.object(jobs.archtxn, 'recover_pending'):
+            manager = jobs.JobManager(Mock(), {"suppressSound": True})
+        entered, release = threading.Event(), threading.Event()
+
+        def save():
+            entered.set()
+            return release.wait(4)
+
+        job = jobs.Job('test', 'test', srcPath=self.path, save_password=save)
+        manager.submit(job, lambda job: None)
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertTrue(manager.list()[0]['savingPassword'])
+            self.assertFalse(manager.cancel(job.id))
+            manager.remove(job.id)
+            self.assertIs(manager.get(job.id), job)
+        finally:
+            release.set()
+        self.assertEqual(manager.shutdown()['cancelled'], [])
+        with manager._cv:
+            self.assertTrue(manager._cv.wait_for(lambda: job.id not in manager._buckets, 3))
+        self.assertEqual(job.status, 'done')
+        self.assertTrue(job.passwordRemembered)
 
     def test_api_unchecked_and_truthy_never_write(self):
         handler = self.handler()
@@ -166,6 +257,48 @@ class KeyringTests(unittest.TestCase):
         handler._send = Mock()
         handler._err("exception " + self.secret)
         self.assertNotIn(self.secret.encode(), handler._send.call_args.args[1])
+
+
+class RetryRemovalTests(unittest.TestCase):
+    def test_retry_and_clear(self):
+        for outcome in (True, False):
+            entered, release = threading.Event(), threading.Event()
+
+            def save():
+                entered.set()
+                release.wait(5)
+                return outcome
+
+            manager = object.__new__(jobs.JobManager)
+            manager._cv = threading.Condition()
+            manager.history = []
+            manager._prune_retry_requests = Mock()
+            job = jobs.Job('test', 'pending', save_password=save)
+            other = jobs.Job('test', 'other', save_password=Mock(return_value=True))
+            manager.jobs = {j.id: j for j in (job, other)}
+            manager.order = list(manager.jobs)
+            for j in (job, other):
+                j.status = 'done'
+                j.passwordSaveFailed = True
+            worker = threading.Thread(target=job.save_password, kwargs={'retry': True})
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertIsNone(job.save_password(retry=True))
+                self.assertEqual(manager.clear_finished(), {'removed': 1, 'retainedSaving': 1})
+                self.assertEqual(manager.order, [job.id])
+                self.assertIsNone(other.save_password(retry=True))
+                manager.remove(job.id)
+                self.assertIn(job.id, manager.jobs)
+            finally:
+                release.set()
+                worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(job.passwordSaveFailed, not outcome)
+            if not outcome:
+                self.assertIs(job.save_password(retry=True), False)
+            self.assertEqual(manager.clear_finished()['removed'], 1)
+            self.assertIsNone(job.save_password(retry=True))
 
 
 class ProtectedKeyringTests(KeyringTests):
@@ -361,15 +494,18 @@ class ProtectedKeyringTests(KeyringTests):
         self.load.assert_not_called()
         self.run.assert_not_called()
 
-    def test_api_passes_touchid_lookup_and_remember(self):
+    def test_api_touchid_lookup_is_not_written_back(self):
         handler = self.handler()
         handler.ctx.settings["passwordAuth"] = "touchid"
         with patch.object(jobs, "make_test_task", return_value=Mock()):
             response = handler._test({"path": self.path, "remember": True})
         self.assertTrue(response["savedPasswordUsed"])
-        self.assertTrue(response["passwordRemembered"])
+        self.assertFalse(response["passwordRemembered"])
         self.assertNotIn(self.secret, json.dumps(response))
         self.api.SecItemCopyMatching.assert_called_once()
+        self.api.SecItemAdd.assert_not_called()
+        self.assertIsNone(handler.ctx.manager.submit.call_args.args[0]._save_password)
+        self.assertTrue(self.saved.defer(self.path, self.secret, handler.ctx.settings)())
         self.api.SecItemAdd.assert_called_once()
         self.run.assert_not_called()
 

@@ -121,6 +121,9 @@ class SavedPasswords:
     def __init__(self):
         self._path = util.state_path("saved-passwords.json")
         self._lock = threading.RLock()
+        self._sequence = 0
+        self._cleared = 0
+        self._written = {}
         raw = util.read_json(self._path, [])
         self._items = []
         if isinstance(raw, list):
@@ -148,6 +151,27 @@ class SavedPasswords:
             return True
         except (OSError, ValueError):
             return False
+
+    def defer(self, path, password, settings):
+        """In-memory only. None means the original consent is no longer valid."""
+        with self._lock:
+            self._sequence += 1
+            ticket = self._sequence
+            key = account(path)
+
+        def save():
+            with self._lock:
+                # Serialize the check and write with clear/forget. A late worker
+                # or manual retry must not overwrite a newer successful save.
+                if (ticket <= self._cleared or ticket <= self._written.get(key, 0)
+                        or key != account(path)):
+                    return None
+                if not self.remember(path, password, opt_in=True,
+                                     auth=settings.get("passwordAuth", "off")):
+                    return False
+                self._written[key] = ticket
+                return True
+        return save
 
     def remember(self, path, password, *, opt_in=False, auth="off"):
         if opt_in is not True or not isinstance(password, str) or not password:
@@ -192,6 +216,7 @@ class SavedPasswords:
 
     def forget(self, path):
         with self._lock:
+            self._written[account(path)] = self._sequence
             if not forget(path):
                 return False
             self._items = [r for r in self._items if r["account"] != account(path)]
@@ -199,6 +224,8 @@ class SavedPasswords:
 
     def clear_all(self):
         with self._lock:
+            self._cleared = self._sequence
+            self._written.clear()
             self._items = [r for r in self._items if not _delete(r["account"])]
             saved = self._save()
             return saved and not self._items

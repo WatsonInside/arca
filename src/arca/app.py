@@ -225,7 +225,7 @@ def _item(title, action, key="", mask=None):
     return it
 
 
-def build_menu(app_name: str) -> None:
+def build_menu(app_name: str, delegate) -> None:
     CMD = 1 << 20
     OPT = 1 << 19
     SHIFT = 1 << 17
@@ -234,6 +234,10 @@ def build_menu(app_name: str) -> None:
     main.addItem_(app_item)
     app_menu = NSMenu.alloc().init()
     app_menu.addItem_(_item(f"关于 {app_name}", "orderFrontStandardAboutPanel:"))
+    app_menu.addItem_(NSMenuItem.separatorItem())
+    settings_item = _item("设置…", "openArcaSettings:", ",", CMD)
+    settings_item.setTarget_(delegate)
+    app_menu.addItem_(settings_item)
     app_menu.addItem_(NSMenuItem.separatorItem())
     app_menu.addItem_(_item(f"隐藏 {app_name}", "hide:", "h"))
     app_menu.addItem_(_item("隐藏其他", "hideOtherApplications:", "h", CMD | OPT))
@@ -350,8 +354,11 @@ class DropShim(NSView):
         if not paths:
             return NSDragOperationNone
         self._active = True
-        eval_js(self._ctx, "window.__arcaDragEnter && window.__arcaDragEnter(%s)"
-                % json.dumps(len(paths)))
+        # The preview needs the real paths to tell an archive from other files;
+        # dispatch still happens only on performDragOperation_ with the paths
+        # re-read from the pasteboard at drop time.
+        eval_js(self._ctx, "window.__arcaDragEnter && window.__arcaDragEnter(%s, %s)"
+                % (json.dumps(len(paths)), json.dumps(paths, ensure_ascii=False)))
         return NSDragOperationCopy
 
     def draggingUpdated_(self, sender):
@@ -1395,6 +1402,18 @@ def _probe_services(ctx) -> dict:
 
 
 class ArcaDelegate(NSObject):
+    @objc.IBAction
+    def openArcaSettings_(self, sender):
+        win = getattr(self.ctx, "window", None)
+        if win is None or win.attachedSheet() is not None:
+            return
+        if win.isMiniaturized():
+            win.deminiaturize_(None)
+        win.makeKeyAndOrderFront_(None)
+        # Share the page's guarded settings action. Never replay a keystroke
+        # or move focus to the sidebar: closing should restore the text caret.
+        eval_js(self.ctx, "document.getElementById('btn-settings')?.click();")
+
     def applicationShouldTerminateAfterLastWindowClosed_(self, app):
         return True
 
@@ -1609,7 +1628,7 @@ def run(argv):
     app.setServicesProvider_(delegate)
     app.setApplicationIconImage_(_load_icon())
 
-    build_menu("Arca")
+    build_menu("Arca", delegate)
     make_window(ctx, url)
     appearance = settings.get("appearance") or "system"
     set_appearance(ctx, appearance)

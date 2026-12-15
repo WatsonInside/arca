@@ -426,6 +426,9 @@ def run(port_file):
           return el.value;
         })()""" % ZSTD_LEVEL)
         call_a, job_a = h.start(0)
+        h.wait_js(f"!!document.querySelector('.toast[data-task-id=\"{job_a}\"] .toast-task')")
+        check("提交压缩后留在当前页，并提供查看任务入口",
+              h.draft()["view"] == "view-compress", h.draft()["view"])
         check("A 请求 inputs/dest 正确",
               call_a["request"]["inputs"] == [str(files["A"])]
               and call_a["request"]["destDir"] == str(dirs["A_dir"]),
@@ -494,7 +497,12 @@ def run(port_file):
               [r["name"] for r in draft["rows"]]
               == [Path(p).name for p in original_a["inputs"]],
               str([r["name"] for r in draft["rows"]]))
-        h.js("document.querySelector('#c-start').click()")
+        _, submitted_id = h.start()
+        task_button = f'.toast.info[data-task-id="{submitted_id}"] .toast-task'
+        h.wait_js(f"!!document.querySelector({json.dumps(task_button)})")
+        check("重试确认后仍留在压缩页", h.draft()["view"] == "view-compress", h.draft()["view"])
+        h.js(f"document.querySelector({json.dumps(task_button)}).click()")
+        h.wait_js("!!document.querySelector('#view-queue.is-active')")
         new_id, extra_ids = None, []
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -506,6 +514,7 @@ def run(port_file):
             time.sleep(0.05)
         check("用户确认后才提交，且只提交一个新任务",
               new_id is not None and len(extra_ids) == 1, str(extra_ids))
+        h.wait_js(f"document.activeElement?.dataset.job === {json.dumps(new_id)}")
         retried_a = h.wait_job(new_id)
         check("重试任务按原请求参数重新执行",
               retried_a["status"] == "done"
@@ -544,6 +553,7 @@ def run(port_file):
               names_b == {"second.txt"}, str(names_b))
 
         # queue order: cancelled before done, recent includes both
+        h.navigate("queue")
         h.wait_js(f"window.__queueIds().includes({json.dumps(job_b)})")
         h.wait_js(f"window.__recentIds().includes({json.dumps(job_b)})")
         queue = h.js("window.__queueIds()") or []
@@ -1094,7 +1104,8 @@ def run(port_file):
         if dest_preserved:
             # Only a correct prefill may be submitted; otherwise the archive
             # would land in the source directory.
-            h.js("document.querySelector('#c-start').click()")
+            h.start()
+            h.navigate("queue")
             new_x = None
             extra_x = []
             deadline = time.monotonic() + 30

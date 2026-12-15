@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """只读发布预检（v3 任务书 T09）。
 
-不构建、不联网、不改 README/资产；复用 package/publish 的版本与资产约定，
+不构建、不改 README/资产；默认不主动联网，--distribution-team 可触发系统信任服务联网。
+复用 package/publish 的版本与资产约定，
 但 import 它们不应产生任何副作用（本脚本会验证这一点）。
 
 用法：
     build/venv/bin/python -S -E -B scripts/release_check.py
     build/venv/bin/python -S -E -B scripts/release_check.py --json
-    build/venv/bin/python -S -E -B scripts/release_check.py --require-signed   # 签名完成后再用
+    build/venv/bin/python -S -E -B scripts/release_check.py --require-signed   # 完整性（含 ad-hoc）
+    build/venv/bin/python -S -E -B scripts/release_check.py --distribution-team TEAMID1234
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import tarfile
@@ -149,15 +152,72 @@ def check_permissions(app: Path) -> dict:
 
 def check_signature(app: Path, require_signed: bool = False) -> list[dict]:
     results = []
-    codesign = _run(["codesign", "-dv", "--verbose=2", str(app)])
-    verify = _run(["codesign", "--verify", "--deep", "--strict", str(app)])
+    try:
+        verify = _run(["codesign", "--verify", "--deep", "--strict", str(app.resolve())])
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [_check("codesign-verify", "FAIL" if require_signed else "WARN", str(exc))]
     signed = verify.returncode == 0
     results.append(_check("codesign-verify", "PASS" if signed else "WARN",
-                          "签名校验通过" if signed else
+                          "签名完整性通过（含 ad-hoc，不代表正式签名或公证）" if signed else
                           "codesign 校验未通过（未签名/未公证属于已知状态，不能作为已签名证据）"))
     if require_signed and not signed:
         results[-1]["status"] = "FAIL"
     return results
+
+
+def check_distribution(app: Path, team: str) -> list[dict]:
+    """Additional checks for the specified .app only, not its installers."""
+    if not re.fullmatch(r"[A-Z0-9]{10}", team):
+        return [_check("developer-id", "FAIL", "需要 10 位大写字母或数字的 Team ID")]
+    target = str(app.resolve())
+    try:
+        info = _run(["codesign", "-dv", "--verbose=4", target])
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [_check("developer-id", "FAIL", str(exc))]
+    lines = info.stdout.decode("utf-8", "replace").splitlines()
+    authority = next((s for s in lines if s.startswith("Authority=")), "")
+    identity = (info.returncode == 0 and authority.startswith("Authority=Developer ID Application:")
+                and f"TeamIdentifier={team}" in lines and "Identifier=com.arca.archive" in lines)
+    runtime = any(re.search(r"^CodeDirectory .*flags=0x[0-9a-fA-F]+\([^)]*\bruntime\b", s)
+                  for s in lines)
+    checks = [_check("developer-id", "PASS" if identity else "FAIL",
+                     f"期望 Developer ID Application / {team} / com.arca.archive"),
+              _check("hardened-runtime", "PASS" if runtime else "FAIL", "检查主程序 runtime 标志")]
+    if not identity or not runtime:
+        return checks
+    for name, command in (("stapled-ticket", ["xcrun", "stapler", "validate", target]),
+                          ("gatekeeper", ["spctl", "--assess", "--type", "execute", "-vv", target])):
+        try:
+            proc = _run(command)
+            detail = proc.stdout.decode("utf-8", "replace").strip()
+            ok = proc.returncode == 0
+            if name == "gatekeeper":
+                ok = ok and "source=Notarized Developer ID" in detail.splitlines()
+            checks.append(_check(name, "PASS" if ok else "FAIL", detail[-500:] or f"rc={proc.returncode}"))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            checks.append(_check(name, "FAIL", str(exc)))
+    return checks
+
+
+def check_resources(app: Path, root: Path = ROOT) -> dict:
+    """Compare source resources, but only fingerprint binaries (signing changes bytes)."""
+    resources = app / "Contents/Resources"
+    source = root / "src"
+    names = [Path("main.py")]
+    names.extend(p.relative_to(source) for p in sorted((source / "arca").rglob("*"))
+                 if p.is_file() and "__pycache__" not in p.parts and p.suffix not in (".pyc", ".pyo"))
+    binaries = ["python/bin/python3.13", "python/lib/libpython3.13.dylib",
+                "app/vendor/7zz", "app/vendor/zstd", "app/vendor/par2"]
+    try:
+        mismatch = [str(name) for name in names
+                    if _sha256(source / name) != _sha256(resources / "app" / name)]
+        if mismatch:
+            return _check("app-resources", "FAIL", "资源与工作树不符：" + ", ".join(mismatch[:5]))
+        hashes = {name: _sha256(resources / name) for name in binaries}
+    except OSError as exc:
+        return _check("app-resources", "FAIL", str(exc))
+    return {**_check("app-resources", "PASS", f"{len(names)} 项源码一致；二进制摘要仅供追溯"),
+            "sha256": hashes}
 
 
 def check_provenance(summary: Path, head: str) -> dict:
@@ -218,14 +278,17 @@ def check_network_wording(package_py: Path) -> dict:
 
 
 def collect(app: Path, dist: Path, summary: Path, head: str,
-            require_signed: bool = False) -> list[dict]:
+            require_signed: bool = False, distribution_team: str | None = None) -> list[dict]:
     results = [check_app_version(app, util.APP_VERSION)]
     results.extend(check_assets(dist, util.APP_VERSION))
     archive = dist / f"Arca-{util.APP_VERSION}-mac.tar.xz"
     if archive.is_file():
         results.append(check_tar_safety(archive))
     results.append(check_permissions(app))
-    results.extend(check_signature(app, require_signed=require_signed))
+    results.extend(check_signature(app, require_signed=require_signed or distribution_team is not None))
+    if distribution_team is not None:
+        results.extend(check_distribution(app, distribution_team))
+        results.append(check_resources(app))
     results.append(check_provenance(summary, head))
     results.append(check_import_side_effects())
     results.append(check_network_wording(ROOT / "scripts" / "package.py"))
@@ -238,7 +301,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     parser.add_argument("--summary", type=Path, default=None)
     parser.add_argument("--head", default=None)
-    parser.add_argument("--require-signed", action="store_true")
+    parser.add_argument("--require-signed", action="store_true", help="要求签名完整性（接受 ad-hoc）")
+    parser.add_argument("--distribution-team", help="另查应用 Developer ID、runtime、装订及 Gatekeeper（可能联网）")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
@@ -251,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             summary = build_dir() / "all-test-summary-missing.json"
     results = collect(args.app, args.dist, summary, head,
-                      require_signed=args.require_signed)
+                      require_signed=args.require_signed, distribution_team=args.distribution_team)
     payload = {"ok": all(r["status"] != "FAIL" for r in results),
                "head": head, "summary": str(summary), "checks": results}
     if args.json:

@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -30,7 +31,7 @@ from arca import util  # noqa: E402
 APP = "Arca"
 DIST = os.path.join(ROOT, "dist")
 BUNDLE = os.environ.get("ARCA_OUT") or os.path.join(DIST, f"{APP}.app")
-PY_SRC = os.environ.get("ARCA_PYTHON") or "/Users/watsoninside/.workbuddy/binaries/python/versions/3.13.12"
+PY_SRC = os.environ.get("ARCA_PYTHON") or str(build_dir() / "python-runtime")
 
 
 def _site_packages() -> str:
@@ -303,19 +304,23 @@ def resign_runtime(contents):
 def smoke_test():
     exe = os.path.join(BUNDLE, "Contents", "MacOS", APP)
     py = os.path.join(BUNDLE, "Contents", "Resources", "python", "bin", "python3.13")
-    env = dict(os.environ)
-    env["PYTHONHOME"] = os.path.join(BUNDLE, "Contents", "Resources", "python")
-    env["PYTHONPATH"] = os.path.join(BUNDLE, "Contents", "Resources", "app")
-    env.pop("PYTHONSTARTUP", None)
-    r = subprocess.run([py, "-c", "import objc, AppKit, WebKit, Security, LocalAuthentication, sys;print(sys.version.split()[0], 'ok')"],
-                       env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    probe = ("import objc, AppKit, WebKit, Security, LocalAuthentication, sys;"
+             "print(sys.version.split()[0], objc.__version__)")
+    r = subprocess.run([py, "-I", "-B", "-c", probe], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     log("  runtime: " + r.stdout.decode("utf-8", "replace").strip())
     if r.returncode != 0:
         raise SystemExit("embedded runtime cannot import pyobjc")
+    python = (Path(ROOT) / ".python-version").read_text().strip()
+    pins = (Path(ROOT) / "requirements-build.txt").read_text().splitlines()
+    bridge = next(line.split("==")[1] for line in pins if line.startswith("pyobjc-core=="))
+    if r.stdout.decode().strip().splitlines()[-1] != f"{python} {bridge}":
+        raise SystemExit(f"嵌入运行时版本不符：需要 CPython {python} / pyobjc-core {bridge}")
     return exe
 
 
 def main():
+    if not os.path.isfile(os.path.join(PY_SRC, "bin", "python3.13")):
+        raise SystemExit(f"未找到 CPython 运行时：{PY_SRC}，请设置 ARCA_PYTHON")
     contents = os.path.join(BUNDLE, "Contents")
     os.makedirs(contents, exist_ok=True)
     build_plist(contents)

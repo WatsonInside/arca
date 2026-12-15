@@ -175,8 +175,36 @@ class Handler(BaseHTTPRequestHandler):
         self._secrets = [password] if password else []
         return password, saved and bool(password)
 
+    def _defer_password(self, body, entry):
+        # Register before inspection/queueing so a concurrent clear also
+        # invalidates slow submissions. Never re-save an automatic lookup.
+        value = body.get("password")
+        if body.get("remember") is True and isinstance(value, str) and value:
+            return self.ctx.saved_passwords.defer(entry, value, self.ctx.settings)
+        return None
+
     def _err(self, message: str, code: int = 400):
         self._json({"ok": False, "error": message}, code)
+
+    def _extract_fail(self, info: dict, code: int | None = None):
+        """Reply with a structured extraction failure the page can act on.
+
+        The legacy ``error`` string stays the main user-facing message; the
+        extra fields are additive so existing clients keep working.
+        """
+        if code is None:
+            code = 409 if info.get("code") in (
+                "dest_type", "dest_changed", "exists", "type_conflict") else 400
+        payload = {"ok": False, "error": info.get("message") or "操作失败"}
+        for key in ("code", "recovery", "target", "detail", "dest", "suggestion"):
+            if info.get(key):
+                payload[key] = info[key]
+        try:
+            return self._json(payload, code)
+        except TypeError:
+            # Older test harnesses replace ``_json`` with a one-argument hook
+            # (mirroring how they replaced ``_err``); keep that shape working.
+            return self._json(payload)
 
     def _busy(self, action: str):
         """Refuse an update while a job is writing files.
@@ -318,6 +346,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._ui_ready(body)
             if path == "/api/inspect":
                 return self._inspect(body)
+            if path == "/api/verify-password":
+                return self._verify_password(body)
             if path == "/api/entries":
                 return self._entries(body)
             if path == "/api/compress":
@@ -330,6 +360,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._preflight(body)
             if path == "/api/jobs/retry-plan":
                 return self._retry_plan(str(body.get("id") or ""))
+            if path == "/api/jobs/retry-password-save":
+                job = ctx.manager.get(str(body.get("id") or ""))
+                result = job.save_password(retry=True) if job else None
+                if result is None:
+                    return self._err("这次保存请求已失效")
+                if not result:
+                    return self._err("密码未保存，请检查钥匙串后重试")
+                return self._json({"ok": True})
             if path == "/api/jobs/retry":
                 jid = str(body.get("id") or "")
                 record = getattr(ctx, "requests", {}).get(jid)
@@ -421,8 +459,7 @@ class Handler(BaseHTTPRequestHandler):
                 ctx.manager.remove(body.get("id", ""))
                 return self._json({"ok": True})
             if path == "/api/jobs/clear":
-                ctx.manager.clear_finished()
-                return self._json({"ok": True})
+                return self._json({"ok": True, **ctx.manager.clear_finished()})
             if path == "/api/reveal":
                 util.reveal_in_finder(body.get("path") or "")
                 return self._json({"ok": True})
@@ -443,8 +480,16 @@ class Handler(BaseHTTPRequestHandler):
             # Repo format / version parsing: the message is the explanation.
             return self._err(str(exc) or "请求参数无效", 400)
         except Exception as exc:  # noqa: BLE001
-            return self._err(util.friendly_error(exc)
-                             or f"{exc.__class__.__name__}: {exc}", 500)
+            if isinstance(exc, OSError):
+                info = util.os_error_info(exc)
+                return self._extract_fail(info, 500)
+            detail = f"{exc.__class__.__name__}: {exc}"[:400]
+            return self._extract_fail({
+                "code": "task_failed",
+                "message": util.friendly_error(exc) or "操作失败：无法完成请求，请稍后重试。",
+                "recovery": util.recovery_for("task_failed"),
+                "detail": detail,
+            }, 500)
         return self._err("unknown endpoint", 404)
 
     # ------------------------------------------------------------------ actions
@@ -664,6 +709,35 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return None
 
+    def _verify_password(self, body):
+        """Confirm a typed password actually decrypts archive data.
+
+        ``/api/inspect`` only proves the header could be read: data-only
+        encrypted archives (7z without -mhe, encrypted ZIP/RAR) list with any
+        password, so the verify button must test one encrypted member before
+        it may claim “密码正确”.
+        """
+        path = (body.get("path") or "").strip()
+        if not path:
+            return self._err("请选择压缩包")
+        entry = self.ctx.engine.resolve(path)
+        if not os.path.exists(entry):
+            return self._err("文件不存在")
+        password, saved = self._password(body, entry)
+        if not password:
+            return self._err("请输入密码")
+        try:
+            info = self._inspect_archive(entry, password, saved=saved)
+            if info.get("needsPassword") and not (info.get("entries") or []):
+                return self._err("密码不正确，或该文件已损坏")
+            enc = [e["path"] for e in info.get("entries", [])
+                   if e.get("encrypted") and not e.get("isDir")]
+            if enc and not self.ctx.engine.check_password(entry, password, enc[0]):
+                return self._err("密码不正确，或该文件已损坏")
+        except eng.EngineError as exc:
+            return self._err(str(exc))
+        return self._json({"ok": True})
+
     def _inspect_archive(self, path, password, saved=False, refresh=False):
         with self.ctx.inspect_lock:
             return self._inspect_archive_locked(path, password, saved, refresh)
@@ -706,6 +780,7 @@ class Handler(BaseHTTPRequestHandler):
     def _target_exists(self, path, archive=False):
         return (os.path.realpath(path) in self.ctx.manager._targets.values()
                 or os.path.exists(path)
+                or os.path.lexists(path)
                 or bool(archive and self.ctx.engine.parts(self.ctx.engine.resolve(path)))
                 # 恢复记录档（.par2 索引与 .vol 数据档）挂在目标名下：归档本体
                 # 不在而 sidecar 在时复用该名字，会让新档与旧恢复记录纠缠。
@@ -729,7 +804,9 @@ class Handler(BaseHTTPRequestHandler):
         requests = getattr(self.ctx, "requests", None)
         if requests is None:
             return
-        requests[jid] = {"path": path, "body": dict(body)}
+        payload = dict(body)
+        payload.pop("remember", None)  # Never replay a prior opt-in after clear.
+        requests[jid] = {"path": path, "body": payload}
         while len(requests) > 60:
             requests.pop(next(iter(requests)), None)
 
@@ -839,6 +916,7 @@ class Handler(BaseHTTPRequestHandler):
         entry = self.ctx.engine.resolve(path)
         if not os.path.exists(entry):
             return self._err("文件不存在")
+        save_password = self._defer_password(body, entry)
         # Partial extraction: validate the selection before a job exists, so
         # bad input is a clean 400 instead of a job that fails after the UI
         # already navigated to the task page.  `entries` absent = whole archive
@@ -882,11 +960,28 @@ class Handler(BaseHTTPRequestHandler):
         else:
             total = int(info.get("uncompressed") or 0)
         dest_root = body.get("destDir") or os.path.dirname(entry)
-        if not os.path.isdir(dest_root):
+        root_kind = util.path_kind(dest_root)
+        if root_kind == "file":
+            if body.get("onExists") == "rename":
+                # "另建名称" at the root: use the suggested fresh sibling folder
+                # as the destination root instead of touching the existing file.
+                dest_root = self._unique_target(dest_root)
+                root_kind = "missing"
+            else:
+                info = util.dest_type_error(dest_root, "root")
+                info["dest"] = dest_root
+                info["suggestion"] = self._unique_target(dest_root)
+                return self._extract_fail(info)
+        if root_kind == "missing":
             try:
                 os.makedirs(dest_root, exist_ok=True)
-            except OSError:
-                return self._err("目标位置不存在或不可写")
+            except OSError as exc:
+                return self._extract_fail(
+                    util.os_error_info(exc, target=dest_root, creating=True))
+            root_kind = util.path_kind(dest_root)
+            if root_kind != "dir":
+                return self._extract_fail(util.dest_type_error(dest_root, "root"))
+        root_id = util.directory_identity(dest_root)
         need = int(total or 0)
         if need > 0:
             try:
@@ -894,25 +989,63 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 free = 0
             if free and free < need + 64 * 1024 * 1024:
-                return self._err("磁盘剩余空间不足：还需要约 %s，可用 %s"
-                                 % (util.human_size(need), util.human_size(free)))
+                return self._extract_fail({
+                    "code": "no_space",
+                    "message": "磁盘剩余空间不足：还需要约 %s，可用 %s"
+                               % (util.human_size(need), util.human_size(free)),
+                    "recovery": util.recovery_for("no_space"),
+                    "target": dest_root,
+                    "detail": "需要约 %s，可用 %s" % (
+                        util.human_size(need), util.human_size(free)),
+                })
         with self.ctx.manager._cv:
+            role, planned = "root", "root"
             if body.get("autoFolder", True):
                 stem = _archive_stem(entry)
                 dest = os.path.join(dest_root, stem)
-                if self._target_exists(dest):
-                    on_exists = str(body.get("onExists") or "")
+                role = "target"
+                on_exists = str(body.get("onExists") or "")
+                kind = util.path_kind(dest)
+                if kind == "file":
+                    # A regular file can never be merged into: it is not a
+                    # folder.  Only a new name is safe; the old code let the
+                    # job fail later with a raw EEXIST error.
                     if on_exists == "rename":
                         dest = self._unique_target(dest)
-                    elif on_exists != "merge":
+                        planned = "merge" if util.path_kind(dest) == "dir" else "fresh"
+                    else:
+                        info = util.dest_type_error(dest, "root")
+                        info["dest"] = dest
+                        info["suggestion"] = self._unique_target(dest)
+                        return self._extract_fail(info)
+                elif kind == "dir" or (kind == "missing"
+                                       and self._target_exists(dest)):
+                    if on_exists == "rename":
+                        dest = self._unique_target(dest)
+                        planned = "merge" if util.path_kind(dest) == "dir" else "fresh"
+                    elif on_exists == "merge":
+                        # A queued job may still be creating this folder; do
+                        # not force a mode now, decide from the real state
+                        # when the task starts.
+                        planned = "merge" if kind == "dir" else "pending"
+                    else:
                         return self._json({
                             "ok": False, "code": "exists", "dest": dest,
                             "suggestion": self._unique_target(dest),
                             "error": "已存在同名文件夹",
+                            "recovery": util.recovery_for("exists"),
+                            "target": dest,
                         }, 409)
+                else:
+                    planned = "fresh"
             else:
                 dest = dest_root
+                role, planned = "root", "root"
+            identities = {dest_root: root_id}
+            if planned == 'merge':
+                identities[dest] = util.directory_identity(dest)
             opts = {
+                "_directories": identities,
                 "archive": entry,
                 "dest": dest,
                 "password": password,
@@ -922,25 +1055,30 @@ class Handler(BaseHTTPRequestHandler):
                 "overwrite": body.get("overwrite") or self.ctx.settings.get("overwrite"),
                 "format": info.get("type") or "",
                 "totalBytes": total,
+                # 服务端预检结论随任务下发；任务真正开始时再核对一次，
+                # 防止预检后目标被替换（TOCTOU），不依赖前端判断。
+                "_role": role,
+                "_planned": planned,
+                "_destRoot": dest_root,
             }
             if entries:
                 opts["entries"] = list(entries)
             label = "解压 " + os.path.basename(entry)
             job = jobs_mod.Job("extract", label, subtitle=os.path.basename(dest),
                                srcPath=entry, destPath=dest, planned=dest,
-                               mode=("merge" if os.path.isdir(dest) else "fresh"),
-                               secrets=[password], bucket=dest_root, total=total,
+                               mode=("merge" if planned in ("merge", "root")
+                                     else "fresh"),
+                               secrets=[password], save_password=save_password,
+                               bucket=dest_root, total=total,
                                format=(info.get("label") or ""),
                                request=jobs_mod.safe_request("extract", body))
-            remembered = (self.ctx.saved_passwords.remember(
-                entry, password, opt_in=True, auth=self.ctx.settings.get("passwordAuth", "off"))
-                          if body.get("remember") is True else False)
             self.ctx.manager._targets[job.id] = os.path.realpath(dest)
             self.ctx.manager.submit(job, jobs_mod.make_extract_task(self.ctx.manager, opts))
             self._record_retry(job.id, "/api/extract", body)
-        return self._json({"ok": True, "job": job.to_dict(), "dest": dest,
-                           "partial": len(entries) if entries else 0,
-                           "savedPasswordUsed": saved, "passwordRemembered": remembered})
+        snapshot = job.to_dict()
+        return self._json({"ok": True, "job": snapshot, "dest": dest,
+                            "partial": len(entries) if entries else 0,
+                           "savedPasswordUsed": saved, "passwordRemembered": snapshot.get("passwordRemembered", False)})
 
     def _test(self, body):
         path = body.get("path") or ""
@@ -949,17 +1087,16 @@ class Handler(BaseHTTPRequestHandler):
         entry = self.ctx.engine.resolve(path)
         password, saved = self._password(body, entry)
         job = jobs_mod.Job("test", "校验 " + os.path.basename(entry), secrets=[password],
+                            save_password=self._defer_password(body, entry),
                            srcPath=entry, planned=entry,
                            format=(body.get("info") or {}).get("label", ""),
                            request=jobs_mod.safe_request("test", body))
-        remembered = (self.ctx.saved_passwords.remember(
-            entry, password, opt_in=True, auth=self.ctx.settings.get("passwordAuth", "off"))
-                      if body.get("remember") is True else False)
         self.ctx.manager.submit(
             job, jobs_mod.make_test_task(self.ctx.manager, entry, password))
         self._record_retry(job.id, "/api/test", body)
-        return self._json({"ok": True, "job": job.to_dict(),
-                           "savedPasswordUsed": saved, "passwordRemembered": remembered})
+        snapshot = job.to_dict()
+        return self._json({"ok": True, "job": snapshot,
+                           "savedPasswordUsed": saved, "passwordRemembered": snapshot.get("passwordRemembered", False)})
 
 
 # ----------------------------------------------------------------- small helpers

@@ -35,6 +35,7 @@ PY = [str(BUILD / "venv/bin/python"), "-S", "-E", "-B"]
 #   custom_cn      - prints "通过 N   失败 M"; M==0 and N>=min required
 SUITES = [
     {"name": "node", "kind": "node", "deps": [], "min": 0},
+    {"name": "directory-model", "kind": "unittest", "script": "directory_model_test", "deps": [], "min": 12},
     {"name": "design", "kind": "design", "script": "design_audit", "deps": [], "min": 0},
     {"name": "selftest", "kind": "custom_cn", "script": "selftest", "deps": ["engine"], "min": 30},
     {"name": "integrity", "kind": "custom_cn", "script": "integrity_test", "deps": [], "min": 80},
@@ -45,6 +46,7 @@ SUITES = [
     {"name": "zip-inspect", "kind": "unittest", "script": "zip_inspect_test", "deps": [], "min": 15},
     {"name": "index-snapshot", "kind": "unittest", "script": "index_snapshot_test", "deps": ["engine"], "min": 16},
     {"name": "benchmark", "kind": "unittest", "script": "benchmark_test", "deps": [], "min": 8},
+    {"name": "benchmark-ui", "kind": "unittest", "script": "benchmark_ui_test", "deps": [], "min": 34},
     {"name": "resources", "kind": "unittest", "script": "resources_test", "deps": ["engine"], "min": 7},
     {"name": "hotspot-profile", "kind": "unittest", "script": "hotspot_profile_test", "deps": [], "min": 3},
     {"name": "extract-safety", "kind": "unittest", "script": "extract_safety_test", "deps": ["engine"], "min": 10},
@@ -60,7 +62,10 @@ SUITES = [
     {"name": "stats", "kind": "passed_failed", "script": "stats_test", "deps": [], "min": 18},
     {"name": "jobwait", "kind": "unittest", "script": "jobwait_test", "deps": [], "min": 5},
     {"name": "menu-cleanup", "kind": "unittest", "script": "menu_cleanup_test", "deps": [], "min": 7},
-    {"name": "partial-extract", "kind": "unittest", "script": "partial_extract_test", "deps": ["engine"], "min": 30},
+    {"name": "partial-extract", "kind": "unittest", "script": "partial_extract_test", "deps": ["engine"], "min": 41},
+    {"name": "extract-destination", "kind": "unittest", "script": "extract_destination_test", "deps": ["engine"], "min": 20},
+    {"name": "extract-feedback-ui", "kind": "unittest", "script": "extract_feedback_ui_test", "deps": [], "min": 7},
+    {"name": "drop-preview", "kind": "unittest", "script": "drop_preview_test", "deps": [], "min": 7},
     {"name": "fuzz-soak", "kind": "unittest", "script": "fuzz_soak_test", "deps": ["engine"], "min": 5},
     {"name": "interrupt-recovery", "kind": "unittest", "script": "interrupt_recovery_test", "deps": ["app"], "min": 5},
     {"name": "shutdown", "kind": "unittest", "script": "shutdown_test", "deps": [], "min": 11},

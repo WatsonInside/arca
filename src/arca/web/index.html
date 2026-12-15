@@ -76,6 +76,9 @@
   <symbol id="i-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round">
     <circle cx="12" cy="12" r="3.8"/><path d="M12 2.8v2.1M12 19.1v2.1M4.5 4.5l1.5 1.5M18 18l1.5 1.5M2.8 12h2.1M19.1 12h2.1M4.5 19.5 6 18M18 6l1.5-1.5"/>
   </symbol>
+  <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4.5 4.5"/>
+  </symbol>
   <symbol id="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
     <path d="M20 14.2A8.2 8.2 0 0 1 9.8 4 8.4 8.4 0 1 0 20 14.2Z"/>
   </symbol>
@@ -344,8 +347,8 @@
           </button>
         </div>
 
-        <div class="hidden" id="x-panel" style="display:flex;flex-direction:column;gap:14px">
-          <div class="card">
+        <div class="hidden" id="x-panel">
+          <div class="card archive-card">
             <div class="card-head">
               <span class="t" id="x-name">—</span>
               <span class="meta" id="x-path"></span>
@@ -353,6 +356,7 @@
               <span class="chip accent hidden" id="x-chip-lock"><svg><use href="#i-lock"/></svg>已加密</span>
               <span class="chip hidden" id="x-chip-split"><svg><use href="#i-layers"/></svg>分卷</span>
               <span class="chip hidden" id="x-chip-par2" title="同目录下有 PAR2 恢复记录"><svg><use href="#i-check-circle"/></svg><span id="x-chip-par2-t">恢复记录</span></span>
+              <button class="btn quiet hidden" id="x-search-open" aria-controls="x-search-row">搜索</button>
               <button class="btn quiet" id="x-change">更换</button>
             </div>
             <div class="meta-grid">
@@ -361,15 +365,27 @@
               <div class="meta-cell"><span>原始大小</span><b id="x-raw">—</b></div>
               <div class="meta-cell"><span>文件数</span><b id="x-count">—</b></div>
             </div>
+            <div class="search-row hidden" id="x-search-row">
+              <label class="search-box" for="x-search-input">
+                <svg class="search-ic" aria-hidden="true"><use href="#i-search"/></svg>
+                <input class="input search-input" id="x-search-input" type="search"
+                       placeholder="搜索完整路径（平铺显示匹配项）" autocomplete="off"
+                       spellcheck="false" aria-label="搜索归档内条目">
+              </label>
+              <button class="btn quiet" id="x-search-close" aria-label="关闭搜索并回到目录视图">关闭</button>
+              <span class="opt-hint" id="x-filter-count" role="status" aria-live="polite"></span>
+            </div>
             <div class="table-wrap" id="x-table-wrap">
               <table class="entries">
-                <thead><tr><th class="selcol"><input type="checkbox" id="x-sel-all" aria-label="全选所有条目"></th><th>名称</th><th style="width:96px;text-align:right">大小</th><th style="width:150px">修改时间</th></tr></thead>
+                <thead><tr><th class="selcol"><input type="checkbox" id="x-sel-all" aria-label="全选所有条目"></th><th>名称</th><th style="width:96px;text-align:right">大小</th><th class="packedcol" scope="col" style="width:110px;text-align:right">压缩后大小</th><th style="width:150px">修改时间</th></tr></thead>
                 <tbody id="x-table"></tbody>
               </table>
             </div>
             <div class="card-foot" id="x-table-foot">
               <span class="opt-hint" id="x-more" role="status" aria-live="polite"></span>
+              <button class="btn quiet hidden" id="x-entries-cancel" aria-label="取消读取完整目录">取消</button>
               <button class="btn quiet hidden" id="x-show-all" aria-controls="x-table">显示全部</button>
+              <button class="btn quiet hidden" id="x-packed-toggle" aria-pressed="false" aria-controls="x-table">显示压缩后大小</button>
               <span class="sel-tools hidden" id="x-sel-tools">
                 <span class="opt-hint" id="x-sel-count" role="status" aria-live="polite">已选 0 项</span>
                 <button class="btn quiet" id="x-sel-all-btn">全选</button>
@@ -380,13 +396,17 @@
             </div>
           </div>
 
+          <span class="sr" id="x-error-live" role="alert" aria-atomic="true"></span>
+          <div class="center-note warn hidden" id="x-error">
+            <svg><use href="#i-alert"/></svg><span id="x-error-text"></span>
+          </div>
           <div class="card">
             <div class="card-body">
               <div class="opt-row" id="x-pw-row">
                 <label for="x-pw">密码</label>
                 <div class="opt-field">
                   <div class="pw-wrap">
-                    <input class="input" id="x-pw" type="password" placeholder="该压缩包需要密码"
+                    <input class="input" id="x-pw" type="password" placeholder="该压缩包需要密码" aria-describedby="x-pw-status"
                            autocomplete="off" spellcheck="false">
                     <div class="pw-tools">
                       <button class="icon-btn" id="x-pw-eye" title="显示密码" aria-label="显示密码"><svg><use href="#i-eye"/></svg></button>
@@ -397,7 +417,7 @@
                     <button class="toggle" id="x-remember" role="checkbox" aria-checked="false" aria-label="记住此密码"></button>
                     <label for="x-remember">记住此密码</label>
                   </div>
-                  <span class="opt-hint" id="x-pw-status" role="status" aria-live="polite"></span>
+                  <span class="opt-hint" id="x-pw-status"></span>
                 </div>
               </div>
               <div class="opt-row">
@@ -433,15 +453,12 @@
               <span id="x-outhint">读取中…</span>
             </div>
             <div class="action-btns">
-              <button class="btn ghost" id="x-test">仅校验</button>
+              <button class="btn ghost" id="x-test" title="校验所有内容，不解压文件">校验整个归档</button>
               <button class="btn primary" id="x-start">开始解压<kbd>⌘↵</kbd></button>
             </div>
           </div>
         </div>
 
-        <div class="center-note warn hidden" id="x-error">
-          <svg><use href="#i-alert"/></svg><span id="x-error-text"></span>
-        </div>
       </section>
 
       <!-- ============================================================ 任务 -->
@@ -481,6 +498,7 @@
 <div class="toasts" id="toasts" aria-live="polite"></div>
 
 <script src="menu.js"></script>
+<script src="directory.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

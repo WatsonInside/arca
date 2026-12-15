@@ -8,6 +8,7 @@ otherwise RAR stays read-only -- 7-Zip itself cannot create RAR archives.
 from __future__ import annotations
 
 import codecs
+import errno
 import glob
 import os
 import re
@@ -83,6 +84,11 @@ _ERROR_HINTS = {
     "No space left on device": "磁盘空间不足",
     "Permission denied": "没有访问权限",
     "Cannot create a file when that file already exists": "目标文件已存在",
+    "Read-only file system": "目标磁盘是只读的，不能写入",
+    "Is a directory": "目标是一个文件夹，不能当作文件写入",
+    "Not a directory": "目标路径里有一段不是文件夹",
+    "File exists": "目标位置已存在同名项目",
+    "No such file or directory": "目标路径已不存在",
 }
 
 
@@ -132,7 +138,21 @@ def _reap_process(proc, timeout: float = 5.0) -> None:
 
 
 class EngineError(Exception):
-    pass
+    """A failure with a user-facing Chinese message and optional diagnostics.
+
+    ``str(exc)`` stays the complete message, so older callers keep working.
+    The extra fields let the job queue carry a stable error code, a matching
+    recovery hint, the target path and raw engine output for the details
+    panel.
+    """
+
+    def __init__(self, message: str = "", *, code: str = "",
+                 recovery: str = "", detail: str = "", target: str = ""):
+        super().__init__(message)
+        self.code = code
+        self.recovery = recovery
+        self.detail = detail
+        self.target = target
 
 
 def _candidate_dirs():
@@ -425,6 +445,58 @@ class Engine:
             if result is not None:
                 return result
         return self._inspect_7zz(entry, raw_path, password, saved=saved)
+
+    def check_password(self, raw_path: str, password: str,
+                       entry_path: str | None = None,
+                       timeout: int = 30) -> bool:
+        """Validate a password for listing-visible encrypted archives.
+
+        Header-encrypted archives already fail in ``inspect``; data-only
+        encrypted ZIP/7z/RAR archives list fine with any password, so the only
+        honest check is decrypting real data.  Test one encrypted member (the
+        first safe name in archive order, which also keeps solid 7z cheap).
+        Returns False on a wrong password; raises EngineError when the engine
+        cannot run or times out.
+        """
+        if not password:
+            return False
+        resolved = self.resolve(raw_path)
+        target = entry_path
+        # 7-Zip parses member names as patterns/switches: a direct target with
+        # leading "-"/"@" or wildcard characters would not address exactly one
+        # member.  Drop it and fall back to the listing-based path below.
+        if target is not None and (target.startswith(("-", "@"))
+                                   or any(ch in target for ch in "*?[")):
+            target = None
+        if target is None:
+            info = self.inspect(raw_path, password)
+            enc = [e["path"] for e in info.get("entries", [])
+                   if e.get("encrypted") and not e.get("isDir")]
+            if not enc:
+                return True
+            # 7-Zip parses names as patterns/switches: a selected entry with
+            # leading "-"/"@" or wildcard characters would not address exactly
+            # one member.  Prefer a plain name; otherwise test the whole archive.
+            target = next((p for p in enc if not p.startswith(("-", "@"))
+                           and not any(ch in p for ch in "*?[")), None)
+            if target is None:
+                cmd = [self.zz, "t", "-p" + password, resolved]
+                return self._run_password_probe(cmd, timeout)
+        cmd = [self.zz, "t", "-p" + password, resolved, target]
+        return self._run_password_probe(cmd, timeout)
+
+    @staticmethod
+    def _run_password_probe(cmd: list[str], timeout: int) -> bool:
+        try:
+            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, env=ENV,
+                                  timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise EngineError("验证密码超时，请改用“仅校验”或稍后重试")
+        except OSError:
+            raise EngineError("无法启动内置 7-Zip 进行密码校验")
+        return proc.returncode == 0
 
     def list_entries(self, raw_path: str, password: str = "",
                      saved: bool = False) -> list[dict]:
@@ -1120,29 +1192,306 @@ def _hint(log: str) -> str:
 ZIP_PASSWORD_HINT = ("ZIP 格式暂不支持含中文等非 ASCII 字符的密码，"
                      "请改用 7z 格式（同时会加密文件名，更安全）")
 
+_ERRNO_LINE = re.compile(r"errno=(\d+)\s*:\s*([^:\n]+?)(?:\s*:\s*(.+))?\s*$")
+_OP_HEAD = re.compile(r"^(?:System\s+)?(?:ERROR|WARNING)\s*:?\s*", re.I)
 
-def describe_error(log: str, code: int, cancelled: bool = False, *,
-                   format: str = "", has_password: bool = False) -> str:
+
+def _errno_entries(log: str) -> list[dict]:
+    """Parse 7-Zip lines of the form ``op : errno=N : reason : path``."""
+    entries = []
+    prev_op = ""
+    for raw in (log or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if "errno=" not in line:
+            cleaned = _OP_HEAD.sub("", line).strip().rstrip(":").strip()
+            if cleaned:
+                prev_op = cleaned
+            continue
+        head, _, tail = line.partition("errno=")
+        op = _OP_HEAD.sub("", head).strip().rstrip(":").strip()
+        if not op:
+            op = prev_op
+        m = _ERRNO_LINE.match("errno=" + tail)
+        if not m:
+            continue
+        path = (m.group(3) or "").strip()
+        if path and path != "/":
+            path = path.rstrip("/") or "/"
+        entries.append({
+            "errno": int(m.group(1)),
+            "reason": m.group(2).strip(),
+            "path": path,
+            "op": op,
+            "line": line,
+        })
+    return entries
+
+
+def _path_state(path: str) -> str:
+    if not path:
+        return ""
+    try:
+        if os.path.isdir(path):
+            return "dir"
+        if os.path.lexists(path):
+            return "file"
+    except OSError:
+        return ""
+    return "missing"
+
+
+def _blocking_file(path: str, dest: str = "") -> str:
+    """Return the nearest non-directory ancestor of ``path`` (up to ``dest``)."""
+    if not path:
+        return ""
+    stop = os.path.abspath(dest) if dest else ""
+    cur = os.path.abspath(path)
+    while cur and cur != os.path.dirname(cur):
+        parent = os.path.dirname(cur)
+        if stop and parent == stop:
+            break
+        if parent and parent != stop and _path_state(parent) == "file":
+            return parent
+        cur = parent
+    if stop and _path_state(stop) == "file":
+        return stop
+    return ""
+
+
+def _input_failure(operation: str, op: str) -> bool:
+    return operation == "test" or any(token in op.lower() for token in (
+        "open archive", "open the archive", "open input", "read input",
+        "open source", "open file for reading"))
+
+
+_INPUT_ERRORS = {
+    errno.ENOENT: ("来源文件已不存在。", "path_missing"),
+    errno.EACCES: ("没有读取来源文件的权限。", "permission"),
+    errno.EPERM: ("没有读取来源文件的权限。", "permission"),
+    errno.ENOTDIR: ("来源路径里有一段不是文件夹。", "not_dir"),
+    errno.EISDIR: ("来源是文件夹，不能当作文件读取。", "is_dir"),
+}
+_INPUT_RECOVERY = "请确认来源文件仍在原位置并且允许读取。"
+
+
+def _classify_errno(entries: list[dict], dest: str = "", operation: str = "") -> dict | None:
+    """Explain 7-Zip errno failures in Chinese, with a matching recovery."""
+    raw_lines = "\n".join(dict.fromkeys(
+        e["line"] for e in entries if e.get("line")))[:800]
+    best = None  # (priority, info)
+
+    def consider(priority, message, code, target="", recovery=""):
+        nonlocal best
+        item = {
+            "message": message,
+            "code": code,
+            "recovery": recovery or util.recovery_for(code),
+            "target": target or "",
+            "detail": raw_lines,
+        }
+        if best is None or priority < best[0]:
+            best = (priority, item)
+
+    for ent in entries:
+        eno = ent["errno"]
+        op = (ent["op"] or "").lower()
+        path = ent["path"]
+        # Testing has no output tree. Other operations can fail on input,
+        # too; never advise changing the output folder for an input error.
+        if _input_failure(operation, op):
+            reason, key = _INPUT_ERRORS.get(eno, ("无法读取来源文件。", "engine_error"))
+            consider(3, reason, key, path, _INPUT_RECOVERY)
+            continue
+        state = _path_state(path)
+        name = os.path.basename(path.rstrip(os.sep)) or path
+        # Archive has a regular file where the target already has a folder.
+        if eno in (errno.ENOTEMPTY, errno.EEXIST) and "delete output folder" in op:
+            if state in ("dir", "missing", ""):
+                consider(1, f"无法解压「{name}」：目标位置已有同名文件夹，"
+                            "但归档需要在这里写入普通文件。",
+                         "type_conflict", path)
+                continue
+        if eno == errno.EISDIR and "open output file" in op:
+            if state in ("dir", "missing", ""):
+                consider(1, f"无法解压「{name}」：目标位置已有同名文件夹，"
+                            "但归档需要在这里写入普通文件。",
+                         "type_conflict", path)
+                continue
+        # Archive has a folder where the target already has a regular file.
+        if eno in (errno.EEXIST, errno.ENOTDIR) and "create folder" in op:
+            if state == "file":
+                consider(1, f"无法创建文件夹「{name}」：目标位置已有同名文件，"
+                            "解压需要在这里创建文件夹。",
+                         "type_conflict", path)
+                continue
+        if eno == errno.ENOTDIR and ("open output file" in op or "create folder" in op):
+            blocker = _blocking_file(path, dest)
+            if blocker:
+                bname = os.path.basename(blocker.rstrip(os.sep)) or blocker
+                cause = "是普通文件，不能用作文件夹" if os.path.isfile(blocker) else "不是文件夹"
+                consider(1, f"无法写入「{name}」：目标路径中的「{bname}」{cause}。",
+                         "type_conflict", blocker)
+                continue
+        # Destination root is a regular file (or cannot be created).
+        if eno == errno.EEXIST and ("create output directory" in op or not op):
+            if path and state == "file":
+                consider(0, util.DEST_TYPE_MESSAGE, "dest_type", path or dest)
+                continue
+            if dest and _path_state(dest) == "file":
+                consider(0, util.DEST_TYPE_MESSAGE, "dest_type", dest)
+                continue
+            if dest and _path_state(dest) == "dir":
+                if not os.access(dest, os.W_OK | os.X_OK):
+                    consider(1, "没有写入权限：无法创建解压目录。",
+                             "permission", dest)
+                    continue
+                consider(2, "无法创建输出目录：解压引擎无法在目标位置创建文件夹。",
+                         "dest_uncreatable", dest)
+                continue
+        if eno in (errno.EACCES, errno.EPERM):
+            if "create" in op:
+                msg = "没有写入权限：无法创建解压目录。"
+            elif "open output file" in op or "write" in op:
+                msg = "没有写入权限：无法写入文件。"
+            else:
+                msg = "没有写入权限：无法写入目标位置。"
+            consider(3, msg, "permission", path or dest)
+        elif eno == errno.EROFS:
+            msg = ("目标磁盘是只读的，无法创建解压目录。"
+                   if "create" in op else "目标磁盘是只读的，无法写入文件。")
+            consider(3, msg, "read_only", path or dest)
+        elif eno == errno.ENOSPC:
+            consider(3, "磁盘空间不足：无法继续写入文件。",
+                     "no_space", path or dest)
+        elif eno == errno.EDQUOT:
+            consider(3, "磁盘配额已满，无法继续写入。", "quota", path or dest)
+        elif eno == errno.ENOENT:
+            consider(4, "目标路径已不存在：文件或文件夹可能已被移动或删除。",
+                     "path_missing", path or dest)
+        elif eno == errno.ENOTDIR:
+            consider(4, "目标路径里有一段不是文件夹，无法写入文件。",
+                     "not_dir", path or dest)
+        elif eno == errno.EISDIR:
+            consider(4, "目标是一个文件夹，不能当作文件写入。",
+                     "is_dir", path or dest)
+        elif eno == errno.ENAMETOOLONG:
+            consider(5, "文件名或路径太长，超出了系统限制。",
+                     "name_too_long", path or dest)
+        elif eno in (errno.EMFILE, errno.ENFILE):
+            consider(5, "打开的文件太多，请稍后再试。",
+                     "too_many_files", path or dest)
+        elif eno == errno.EEXIST:
+            consider(5, "目标位置已存在同名项目，无法创建所需路径。",
+                     "exists", path or dest)
+        else:
+            consider(9, "归档引擎报告了错误。", "engine_error", path or dest,
+                     "请查看技术详情并确认相关文件和路径可用。")
+    return best[1] if best else None
+
+
+_HINT_CODES = {
+    "密码不正确": "zip_password",
+    "磁盘空间不足": "no_space",
+    "没有访问权限": "permission",
+    "目标文件已存在": "exists",
+    "目标磁盘是只读的，不能写入": "read_only",
+    "目标是一个文件夹，不能当作文件写入": "is_dir",
+    "目标路径里有一段不是文件夹": "not_dir",
+    "目标位置已存在同名项目": "exists",
+    "目标路径已不存在": "path_missing",
+}
+
+
+def _raw_error_detail(log: str) -> str:
+    lines = [l.strip() for l in (log or "").splitlines() if l.strip()]
+    errs = [l for l in lines
+            if l.startswith("ERROR") or l.startswith("WARNING")
+            or l.startswith("System ERROR") or "Error" in l or "errno=" in l]
+    return "\n".join(dict.fromkeys(errs or lines[-3:]))[:600]
+
+
+def diagnose_error(log: str, code: int, cancelled: bool = False, *,
+                   format: str = "", has_password: bool = False,
+                   dest: str = "", operation: str = "") -> dict:
+    """Return ``{message, code, recovery, target, detail}`` for a failed run.
+
+    ``message`` is a concise Chinese cause for the main UI; ``detail`` keeps
+    the raw engine lines for the collapsible diagnostics area.  Classification
+    prefers structured ``errno=`` output and only falls back to a small set of
+    literal engine messages, so an unknown failure is never blamed on a
+    same-name conflict.
+    """
     if cancelled:
-        return "已取消"
+        return {"message": "已取消", "code": "cancelled", "recovery": "",
+                "target": dest or "", "detail": ""}
     if code != 0 and format == "zip" and has_password and "E_INVALIDARG" in (log or "").upper():
-        return ZIP_PASSWORD_HINT
+        return {"message": ZIP_PASSWORD_HINT, "code": "zip_password",
+                "recovery": "", "target": "", "detail": ""}
+    operation = operation or ("extract" if dest else "")
+    # Piped 7zz progress may end with backspaces immediately before ERROR:.
+    # Preserve record boundaries so details exclude scan paths and redraws.
+    if "\x08" in (log or ""):
+        log = _PROGRESS_SEP.sub("\n", log)
+    entries = _errno_entries(log)
+    if entries:
+        found = _classify_errno(entries, dest, operation)
+        if found:
+            return found
+    # Match the error kind, never a member name or the distinct encrypted
+    # variant ("CRC Failed in encrypted file. Wrong password?").
+    if code and re.search(r"^[ \t]*ERROR:[ \t]*(?:CRC Failed|Data Error)[ \t]*(?::|$)",
+                          log or "", re.I | re.M):
+        return {"message": "数据校验失败，压缩包可能已损坏或不完整。",
+                "code": "archive_corrupt",
+                "recovery": "请重新下载压缩包或向提供方索取完整副本。",
+                "target": "", "detail": _raw_error_detail(log)}
     hint = _hint(log)
     if hint:
-        return hint
+        hcode = _HINT_CODES.get(hint, "")
+        if _input_failure(operation, log or ""):
+            for message, source_code in _INPUT_ERRORS.values():
+                if source_code == hcode:
+                    return {"message": message, "code": hcode, "recovery": _INPUT_RECOVERY,
+                            "target": "", "detail": _raw_error_detail(log)}
+        return {"message": hint, "code": hcode,
+                "recovery": util.recovery_for(hcode),
+                "target": dest or "", "detail": _raw_error_detail(log)}
     lines = [l.strip() for l in (log or "").splitlines()
              if l.strip() and not l.strip().startswith("7-Zip")]
     errs = [l for l in lines if l.startswith("ERROR") or "Error" in l]
-    if errs:
-        return errs[-1].replace("ERROR: ", "").replace("System ERROR:", "").strip()[:200]
+    if errs or (code == 2 and operation == "test"):
+        message, recovery = {
+            "extract": ("解压失败：解压引擎报告了错误。", util.recovery_for("engine_error")),
+            "compress": ("压缩失败：归档引擎报告了错误。", "请查看技术详情并检查来源文件和保存位置。"),
+            "test": ("校验失败：归档引擎报告了错误。", "请查看技术详情并确认压缩包可读取。"),
+        }.get(operation, ("归档引擎报告了错误。", "请查看技术详情并确认相关文件和路径可用。"))
+        return {"message": message, "code": "engine_error", "recovery": recovery,
+                "target": dest or "", "detail": _raw_error_detail(log)}
     if code == 0:
-        return ""
+        return {"message": "", "code": "", "recovery": "",
+                "target": "", "detail": ""}
     if code == 1:
-        return "完成，但存在警告（部分文件被跳过）"
+        return {"message": "完成，但存在警告（部分文件被跳过）",
+                "code": "warning", "recovery": "", "target": "", "detail": ""}
     if code == 2:
-        return "操作失败"
+        return {"message": "操作失败", "code": "task_failed",
+                "recovery": util.recovery_for("task_failed"),
+                "target": dest or "", "detail": ""}
     if code == 8:
-        return "内存不足"
+        return {"message": "内存不足", "code": "no_memory",
+                "recovery": "请关闭占用内存的程序后重试。",
+                "target": "", "detail": ""}
     if code == 255:
-        return "已取消"
-    return f"操作失败（代码 {code}）"
+        return {"message": "已取消", "code": "cancelled", "recovery": "",
+                "target": "", "detail": ""}
+    return {"message": f"操作失败（代码 {code}）", "code": "task_failed",
+            "recovery": util.recovery_for("task_failed"),
+            "target": dest or "", "detail": ""}
+
+
+def describe_error(log: str, code: int, cancelled: bool = False, *,
+                   format: str = "", has_password: bool = False) -> str:
+    return diagnose_error(log, code, cancelled, format=format,
+                          has_password=has_password)["message"]

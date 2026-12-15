@@ -39,9 +39,11 @@ def is_heavy_compress(opts: dict) -> bool:
 class Job:
     __slots__ = ("id", "kind", "title", "subtitle", "status", "percent", "phase",
                  "item", "speed", "eta", "total", "done", "outputs", "error",
+                 "errorCode", "errorDetail", "errorRecovery", "errorTarget",
                  "created", "started", "finished", "cancel", "result", "log",
                  "srcPath", "destPath", "format", "sizeText", "inputs", "bucket",
-                 "planned", "mode", "request", "_lock", "_task", "_secrets", "heavy")
+                 "planned", "mode", "request", "_lock", "_task", "_secrets", "heavy",
+                 "_save_password", "_saving", "passwordSaveFailed", "passwordRemembered")
 
     def __init__(self, kind: str, title: str, **extra):
         self.id = uuid.uuid4().hex[:12]
@@ -58,6 +60,12 @@ class Job:
         self.done = 0
         self.outputs = []
         self.error = ""
+        # Structured failure details: the stable code and recovery drive the
+        # page's wording; errorDetail keeps raw engine lines for diagnostics.
+        self.errorCode = ""
+        self.errorDetail = ""
+        self.errorRecovery = ""
+        self.errorTarget = ""
         self.created = time.time()
         self.started = None
         self.finished = None
@@ -86,6 +94,39 @@ class Job:
         self._lock = threading.RLock()
         self._secrets = tuple(p for p in extra.get("secrets", ()) if p)
         self.heavy = bool(extra.get("heavy", False))
+        self._save_password = extra.get("save_password")
+        self._saving = self.passwordSaveFailed = self.passwordRemembered = False
+
+    def prepare_removal(self):
+        # A request may already hold this Job after manager.get(). Invalidate
+        # its pending retry under the same lock used to claim the callback.
+        with self._lock:
+            if self._saving or self.status in ('queued', 'running'):
+                return False
+            self._save_password = None
+            return True
+
+    def save_password(self, *, retry=False):
+        # Never let a Keychain exception change the engine result or leak into logs.
+        with self._lock:
+            if retry and (self.status != "done" or not self.passwordSaveFailed or self._saving):
+                return None
+            save, self._save_password = self._save_password, None
+            if not save:
+                return None
+            self._saving = True
+        try:
+            result = save()
+        except Exception:
+            result = False
+        with self._lock:
+            self.passwordRemembered = result is True
+            self.passwordSaveFailed = result is False
+            if self.passwordSaveFailed:
+                self._save_password = save
+            if retry:
+                self._saving = False
+        return result
 
     def to_dict(self):
         with self._lock:
@@ -96,12 +137,19 @@ class Job:
                 "item": self.item, "speed": round(self.speed, 1),
                 "eta": self.eta, "total": self.total, "done": self.done,
                 "outputs": list(self.outputs), "error": self.error,
+                "errorCode": self.errorCode,
+                "errorDetail": self.errorDetail,
+                "errorRecovery": self.errorRecovery,
+                "errorTarget": self.errorTarget,
                 "created": self.created, "started": self.started,
                 "finished": self.finished, "srcPath": self.srcPath,
                 "destPath": self.destPath, "format": self.format,
                 "sizeText": self.sizeText, "result": self.result,
                 "inputs": list(self.inputs),
                 "mode": self.mode,
+                "passwordRemembered": self.passwordRemembered,
+                "passwordSaveFailed": self.passwordSaveFailed,
+                "savingPassword": self._saving,
             }, self._secrets)
 
     def update(self, **kw):
@@ -304,12 +352,12 @@ class JobManager:
             if not job:
                 return False
             status = job.to_dict()["status"]
-            if status not in ("queued", "running"):
+            if status not in ("queued", "running") or job._saving:
                 return False
             job.cancel.set()
             if status == "queued":
                 job.update(status="cancelled", phase="已取消",
-                           finished=time.time(), error="已取消")
+                           finished=time.time(), **self._cancelled_fields())
                 self._q = [i for i in self._q if i != job_id]
                 self._buckets.pop(job_id, None)
                 self._targets.pop(job_id, None)
@@ -325,6 +373,8 @@ class JobManager:
         if self.cancel(job_id):
             return
         with self._cv:
+            if job_id in self.jobs and not self.jobs[job_id].prepare_removal():
+                return
             self.jobs.pop(job_id, None)
             if job_id in self.order:
                 self.order.remove(job_id)
@@ -351,7 +401,7 @@ class JobManager:
                     continue
                 job.cancel.set()
                 job.update(status="cancelled", phase="已取消", finished=time.time(),
-                           error="应用退出，任务已取消")
+                           error="应用退出，任务已取消", errorCode="cancelled")
                 self._q = [i for i in self._q if i != jid]
                 self._buckets.pop(jid, None)
                 self._targets.pop(jid, None)
@@ -359,13 +409,13 @@ class JobManager:
                 active.remove(jid)
             for jid in active:
                 job = self.jobs.get(jid)
-                if job is not None:
+                if job is not None and not job._saving:
                     job.cancel.set()
                     job.update(phase="应用退出，正在取消…")
             self._cv.notify_all()
-        cancelled = list(active)
+            cancelled = [jid for jid in active if not self.jobs[jid]._saving]
         # Outside the lock: terminate children first so blocked reads unwind.
-        for jid in active:
+        for jid in cancelled:
             procs.terminate_job(jid)
         deadline = started + max(0.5, float(timeout))
         with self._cv:
@@ -404,13 +454,17 @@ class JobManager:
                 except OSError:
                     pass
 
-    def clear_finished(self) -> None:
+    def clear_finished(self) -> dict:
+        removed = retained = 0
         with self._cv:
             for jid in list(self.order):
                 job = self.jobs.get(jid)
-                if job and job.to_dict()["status"] not in ("queued", "running"):
+                if job and job.prepare_removal():
                     self.jobs.pop(jid, None)
                     self.order.remove(jid)
+                    removed += 1
+                elif job and job._saving:
+                    retained += 1
             # The panel shows finished jobs and, when none are left, the persisted
             # history.  Clearing only the in-memory list left that history behind,
             # so the button appeared to do nothing.
@@ -419,6 +473,7 @@ class JobManager:
         self._prune_retry_requests()
         if had_history:
             util.write_json(util.state_path("history.json"), [])
+        return {"removed": removed, "retainedSaving": retained}
 
     # ------------------------------------------------------- crash journal
     def _journal_path(self, job_id: str) -> str:
@@ -560,6 +615,46 @@ class JobManager:
         return recovered
 
     # ------------------------------------------------------------------ worker
+    def _job_failure(self, exc: Exception) -> dict:
+        """Turn any task exception into structured, user-readable fields."""
+        if isinstance(exc, eng.EngineError):
+            message = str(exc) or "任务失败，未能确定具体原因。"
+            code = getattr(exc, "code", "") or ""
+            if not code:
+                code = _classify_message(message)
+            recovery = (getattr(exc, "recovery", "") or ""
+                        or util.recovery_for(code))
+            return {"error": message, "errorCode": code,
+                    "errorRecovery": recovery,
+                    "errorDetail": getattr(exc, "detail", "") or "",
+                    "errorTarget": getattr(exc, "target", "") or ""}
+        if isinstance(exc, OSError):
+            info = util.os_error_info(exc)
+            friendly = util.friendly_error(exc)
+            if friendly:
+                message = friendly
+            else:
+                message = info["message"]
+            return {"error": message, "errorCode": info["code"],
+                    "errorRecovery": info["recovery"],
+                    "errorDetail": info["detail"],
+                    "errorTarget": info["target"]}
+        message = str(exc) or "任务失败，未能确定具体原因。"
+        code = _classify_message(message)
+        detail = ""
+        if not _has_cjk(message):
+            detail = f"{type(exc).__name__}: {message}"[:300]
+            message = "任务失败，未能确定具体原因。"
+            code = "task_failed"
+        return {"error": message, "errorCode": code,
+                "errorRecovery": util.recovery_for(code),
+                "errorDetail": detail, "errorTarget": ""}
+
+    def _cancelled_fields(self) -> dict:
+        return {"error": "已取消", "errorCode": "cancelled",
+                "errorRecovery": util.recovery_for("cancelled"),
+                "errorDetail": "", "errorTarget": ""}
+
     def _loop(self):
         while True:
             with self._cv:
@@ -576,7 +671,8 @@ class JobManager:
                 job = self.jobs[jid]
                 bucket = self._buckets[jid]
                 if job.cancel.is_set():
-                    job.update(status="cancelled", phase="已取消", finished=time.time())
+                    job.update(status="cancelled", phase="已取消",
+                               finished=time.time(), **self._cancelled_fields())
                     self._buckets.pop(jid)
                     self._targets.pop(jid, None)
                     self._forget_pending(jid)
@@ -589,22 +685,32 @@ class JobManager:
             procs.bind(jid)
             try:
                 job._task(job)  # noqa: SLF001
-                if job.cancel.is_set():
-                    job.update(status="cancelled", phase="已取消",
-                               finished=time.time(), error="已取消")
-                else:
-                    # item is the file being worked on: it must not linger on a
-                    # finished card (the subtitle falls back to the summary).
+                # Commit success against cancel/shutdown while holding the same
+                # lock, but never block the whole queue on a Keychain call.
+                with self._cv:
+                    if job.cancel.is_set():
+                        job.update(status="cancelled", phase="已取消",
+                                   finished=time.time(), **self._cancelled_fields())
+                        continue
+                    if job._save_password:
+                        job._saving = True
+                        job.update(phase="正在保存密码", item="")
+                    else:
+                        job.update(status="done", percent=100.0, phase="完成",
+                                   finished=time.time(), eta=0, item="")
+                        continue
+                job.save_password()
+                with self._cv:
+                    job._saving = False
                     job.update(status="done", percent=100.0, phase="完成",
                                finished=time.time(), eta=0, item="")
             except Exception as exc:  # noqa: BLE001
                 if job.cancel.is_set():
-                    job.update(status="cancelled", phase="已取消", error="已取消",
-                               finished=time.time())
+                    job.update(status="cancelled", phase="已取消",
+                               finished=time.time(), **self._cancelled_fields())
                 else:
-                    msg = util.friendly_error(exc) or str(exc) or exc.__class__.__name__
-                    job.update(status="error", phase="失败", error=msg,
-                               finished=time.time())
+                    job.update(status="error", phase="失败",
+                               finished=time.time(), **self._job_failure(exc))
             finally:
                 try:
                     self._record(job)
@@ -727,9 +833,12 @@ def make_compress_task(mgr: JobManager, opts: dict):
             # A crashed or killed 7zz leaves a half-written archive behind; it
             # cannot be opened, so it is never worth keeping.
             _cleanup_outputs(opts, job.started or job.created)
-            raise eng.EngineError(eng.describe_error(
-                log, code, format=opts["format"],
-                has_password=bool(opts.get("password"))) or "压缩失败")
+            info = eng.diagnose_error(
+                log, code, format=opts["format"], operation="compress",
+                has_password=bool(opts.get("password")))
+            if not info.get("message"):
+                info["message"] = "压缩失败"
+            raise _engine_error(info)
 
         entry = mgr.engine.resolve(opts["output"])
         files = mgr.engine.parts(entry) or [entry]
@@ -881,23 +990,141 @@ def _txn_commit(job: Job, mgr: JobManager, opts: dict, total: int,
     return True
 
 
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text or "")
+
+
+def _classify_message(message: str) -> str:
+    """Best-effort code for legacy plain-string EngineErrors (no attrs)."""
+    msg = message or ""
+    if msg.startswith("文件不存在"):
+        return "path_missing"
+    if "归档包含" in msg or "不安全路径" in msg:
+        return "unsafe_archive"
+    if "未找到" in msg and ("7-Zip" in msg or "zstd" in msg or "par2" in msg):
+        return "engine_missing"
+    if "密码" in msg:
+        return "password"
+    if "空间不足" in msg or "配额" in msg:
+        return "no_space"
+    if "只读" in msg:
+        return "read_only"
+    if "权限" in msg:
+        return "permission"
+    if "已取消" in msg:
+        return "cancelled"
+    return "task_failed"
+
+
+def _engine_error(info: dict) -> eng.EngineError:
+    code = info.get("code") or "task_failed"
+    return eng.EngineError(
+        info.get("message") or "任务失败，未能确定具体原因。",
+        code=code,
+        recovery=info.get("recovery") or util.recovery_for(code),
+        detail=info.get("detail") or "",
+        target=info.get("target") or "",
+    )
+
+
 def make_extract_task(mgr: JobManager, opts: dict):
     def task(job: Job):
         entry = mgr.engine.resolve(opts["archive"])
         dest = opts["dest"]
         entries = opts.get("entries") or None
-        fresh = not os.path.isdir(dest)          # did we create this folder?
-        job.update(mode="fresh" if fresh else "merge")
+        role = opts.get("_role") or "target"
+        planned = opts.get("_planned") or ""
+        explicit = bool(opts.get("_role") or opts.get("_planned"))
+        root = dest if role == "root" else (
+            opts.get("_destRoot")
+            or os.path.dirname(dest.rstrip(os.sep)) or dest)
+        # Re-check the destination type right before writing: the enqueue-time
+        # precheck is not enough if the path changed while the job was queued.
+        kind = util.path_kind(dest)
+        if explicit and role == "target":
+            root_kind = util.path_kind(root)
+            if root_kind == "file":
+                raise _engine_error(util.dest_type_error(root, "root"))
+            if root_kind == "missing":
+                raise _engine_error(util.dest_changed_error(root, "root_missing"))
+        if role == "root":
+            if kind == "file":
+                raise _engine_error(util.dest_type_error(dest, "root"))
+            if kind == "missing":
+                if explicit:
+                    raise _engine_error(util.dest_changed_error(dest, "root_missing"))
+                fresh = True
+                mode = "fresh"
+            else:
+                fresh = False
+                mode = "merge"
+        else:
+            if kind == "file":
+                raise _engine_error(util.dest_type_error(dest, "root"))
+            if planned == "fresh":
+                if kind == "dir":
+                    raise _engine_error(util.dest_changed_error(dest, "target_appeared"))
+                fresh = True
+                mode = "fresh"
+            elif planned == "merge":
+                if kind == "missing":
+                    raise _engine_error(util.dest_changed_error(dest, "target_missing"))
+                fresh = False
+                mode = "merge"
+            else:
+                # Direct job submission without a server precheck conclusion:
+                # keep the historical rule (existing folder => merge).
+                fresh = kind != "dir"
+                mode = "fresh" if fresh else "merge"
+        job.update(mode=mode)
         # Record ownership semantics before any write: after a crash the next
         # launch can say whether existing files were supposed to be preserved.
-        mgr.journal_update(job, mode="fresh" if fresh else "merge")
+        mgr.journal_update(job, mode=mode)
         # Merge destinations cannot be rmtree'd on rollback: pre-existing files
         # and other tasks' outputs must survive.  Snapshot the tree first, then
         # delete only paths that appeared during this job (and empty directories
         # this job created).  Buckets serialise jobs sharing a dest_root, so the
         # diff is attributable to this task; external writers are out of scope.
+        identities = dict(opts.get('_directories', {}))
+
+        def check_directories():
+            for path, expected in identities.items():
+                try:
+                    actual = util.directory_identity(path)
+                except (NotADirectoryError, FileNotFoundError):
+                    actual = None
+                if actual != expected:
+                    raise _engine_error(util.dest_changed_error(path, 'replaced'))
+
+        check_directories()
+        if explicit and not fresh and dest not in identities:
+            identities[dest] = util.directory_identity(dest)
         before = None if fresh else _snapshot_tree(dest)
-        os.makedirs(dest, exist_ok=True)
+        check_directories()
+        try:
+            if not explicit:
+                os.makedirs(dest, exist_ok=not fresh)
+            elif fresh:
+                os.mkdir(dest)
+        except FileExistsError:
+            now = util.path_kind(dest)
+            if now == "file":
+                info = util.dest_type_error(dest, "root" if role == "root" else "target")
+            elif mode == "fresh":
+                # Includes a queued "pending" merge whose folder appeared in
+                # the tiny gap before makedirs: the new folder belongs to
+                # someone else and must not be treated as this job's output.
+                info = util.dest_changed_error(dest, "target_appeared")
+            else:
+                info = util.dest_changed_error(
+                    dest, "root_missing" if role == "root" else "target_missing")
+            raise _engine_error(info)
+        except OSError as exc:
+            if explicit and isinstance(exc, FileNotFoundError) and role == "target":
+                info = util.dest_changed_error(root, "root_missing")
+            else:
+                info = util.os_error_info(exc, target=dest, creating=True)
+            raise _engine_error(info)
 
         def guarded(run):
             # 失败与取消同策：fresh 删本次新建目录；merge 只清本次新增文件与
@@ -954,7 +1181,18 @@ def make_extract_task(mgr: JobManager, opts: dict):
             if job.cancel.is_set():
                 raise RuntimeError("已取消")
             if code not in (0, 1):
-                raise eng.EngineError(eng.describe_error(log, code) or "解压失败")
+                info = eng.diagnose_error(log, code, dest=dest, operation="extract")
+                if not info.get("message"):
+                    info["message"] = "解压失败"
+                elif info.get("message") == "操作失败":
+                    # Genuinely unknown failure: say so, instead of a bare
+                    # generic label, and keep the raw engine tail as detail.
+                    info["message"] = "任务失败，未能确定具体原因。"
+                    info["code"] = "task_failed"
+                    info["recovery"] = util.recovery_for("task_failed")
+                    raw = (log or "").strip()
+                    info["detail"] = raw[-400:] if raw else ""
+                raise _engine_error(info)
             written = max(0, _count_files(dest) - before_files)
             job.update(outputs=[dest], destPath=dest, srcPath=entry,
                        result={"dest": dest, "files": written,
@@ -1084,7 +1322,10 @@ def make_test_task(mgr: JobManager, archive: str, password: str = ""):
         if job.cancel.is_set():
             raise RuntimeError("已取消")
         if code != 0:
-            raise eng.EngineError(eng.describe_error(log, code) or "校验未通过")
+            info = eng.diagnose_error(log, code, operation="test")
+            if not info.get("message"):
+                info["message"] = "校验未通过"
+            raise _engine_error(info)
         job.update(result={"ok": True, "detail": "所有文件完好"},
                    phase="校验通过")
     return task

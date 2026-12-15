@@ -22,9 +22,9 @@ brief:
 	@$(PY) scripts/design_audit.py | tail -1
 
 setup:
+	python3 -SEB -c 'import platform, sys; v = open(".python-version").read().strip(); sys.exit(0 if platform.python_version() == v else "需要 Python " + v)'
 	python3 -m venv $(ARCA_BUILD_DIR)/venv
-	$(ARCA_BUILD_DIR)/venv/bin/pip install pyobjc-framework-Cocoa pyobjc-framework-WebKit \
-		pyobjc-framework-Security pyobjc-framework-LocalAuthentication
+	$(ARCA_BUILD_DIR)/venv/bin/python -m pip install -r requirements-build.txt
 
 thirdparty:
 	$(PY) scripts/build_thirdparty.py

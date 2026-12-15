@@ -42,6 +42,7 @@ tempfile.tempdir = str(_LOCAL_TMP)
 _HOME_BASELINE = {p.name for p in _LOCAL_TMP.glob("arca-partial-home-*")}
 _HOME_DIR = tempfile.mkdtemp(prefix="arca-partial-home-", dir=_LOCAL_TMP)
 os.environ["HOME"] = _HOME_DIR
+os.environ["ARCA_HOME"] = _HOME_DIR
 
 from arca import engine as eng            # noqa: E402
 from arca import jobs as jobs_mod         # noqa: E402
@@ -144,7 +145,7 @@ def build_fixtures(root: Path):
 
     many = root / "many.zip"
     with zipfile.ZipFile(many, "w", zipfile.ZIP_STORED) as zf:
-        for i in range(810):
+        for i in range(1000):
             zf.writestr(f"f{i:04d}.txt", b"x")
     fixtures["many"] = many
     return fixtures
@@ -192,6 +193,14 @@ class EntryValidationTests(unittest.TestCase):
         entries, err = srv._validate_entries(["b.txt", "a.txt", "子目录/c.txt"])
         self.assertEqual(err, "")
         self.assertEqual(entries, ["b.txt", "a.txt", "子目录/c.txt"])
+
+    def test_limit_boundary_is_exactly_1000(self):
+        entries, err = srv._validate_entries([f"f{i:04d}.txt" for i in range(1000)])
+        self.assertEqual(err, "")
+        self.assertEqual(len(entries), 1000)
+        entries, err = srv._validate_entries([f"f{i:04d}.txt" for i in range(1001)])
+        self.assertIsNone(entries)
+        self.assertIn("1000", err)
 
     def test_rejections_are_clean(self):
         cases = {
@@ -311,12 +320,52 @@ class PartialExtractHttpTests(unittest.TestCase):
                 found.append(os.path.relpath(os.path.join(root, name), self.dest))
         return sorted(found)
 
+    def test_corrupt_zip_reports_crc_for_test_and_extract(self):
+        archive = self.work / "broken.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr("apple.txt", b"new")
+            zf.writestr("orange.txt", b"orange")
+        archive.write_bytes(archive.read_bytes().replace(b"orangePK", b"ORG123PK", 1))
+        with zipfile.ZipFile(archive) as zf:
+            self.assertEqual(zf.testzip(), "orange.txt")
+        for api in ("/test", "/extract"):
+            with self.subTest(api=api):
+                status, body = self.client.call(api, {
+                    "path": str(archive), "destDir": str(self.dest), "remember": False})
+                self.assertEqual(status, 200, body)
+                job = self.client.wait(body["job"]["id"])
+                self.assertEqual(job["status"], "error")
+                self.assertEqual(job["errorCode"], "archive_corrupt")
+                self.assertIn("校验失败", job["error"])
+                self.assertIn("重新下载", job["errorRecovery"])
+                self.assertNotIn("保存位置", job["errorRecovery"])
+                self.assertIn("CRC Failed : orange.txt", job["errorDetail"])
+                self.assertNotIn("\x08", job["errorDetail"])
+
     # ------------------------------------------------------------ happy paths
     def test_absent_entries_keeps_whole_archive(self):
         job = self.run_job("7z")
         self.assertEqual(job["status"], "done", job.get("error"))
         self.assertEqual(self.names(), ["a.txt", "b.txt", "子目录/c.txt",
                                        "子目录/嵌套/d.txt"])
+
+    def test_http_1000_entries_accepted_and_creates_job(self):
+        job = self.run_job("many", [f"f{i:04d}.txt" for i in range(1000)])
+        self.assertEqual(job["status"], "done", job.get("error"))
+        extracted = self.names()
+        self.assertEqual(len(extracted), 1000)
+        self.assertEqual((extracted[0], extracted[-1]), ("f0000.txt", "f0999.txt"))
+
+    def test_http_1001_entries_rejected_without_creating_job(self):
+        _status, before_body = self.client.call("/jobs")
+        before = {job["id"] for job in before_body.get("jobs", [])}
+        status, body = self.extract("zip", [f"f{i:04d}.txt" for i in range(1001)])
+        self.assertEqual(status, 400, body)
+        self.assertFalse(body.get("ok"))
+        self.assertIn("1000", str(body.get("error")))
+        _status, after_body = self.client.call("/jobs")
+        after = {job["id"] for job in after_body.get("jobs", [])}
+        self.assertEqual(after, before, "超限请求不得创建任务")
 
     def test_7z_single_file(self):
         job = self.run_job("7z", ["a.txt"])
@@ -461,17 +510,25 @@ class PartialExtractHttpTests(unittest.TestCase):
 
     # ------------------------------------------------------- retry / rollback
     def test_retry_keeps_entries_semantics(self):
-        # First attempt fails because the auto-folder name is occupied by a
-        # regular file; after removing the blocker, /jobs/retry must re-run the
-        # same partial request (entries included) and extract only a.txt.
-        blocker = self.dest / "plain"
-        blocker.write_bytes(b"not a directory")
+        # First attempt fails inside the job because the selected entry
+        # collides with an existing directory of the same name (file over
+        # directory, overwrite); after removing the blocker, /jobs/retry must
+        # re-run the same partial request (entries included) and extract only
+        # a.txt.  (A regular file occupying the auto-folder name is now rejected
+        # before enqueue -- covered by extract_destination_test.)
+        target = self.dest / "plain"
+        (target / "a.txt").mkdir(parents=True)
+        (target / "a.txt" / "blocker.txt").write_bytes(b"keep")
         status, body = self.extract(
-            "7z", ["a.txt"], autoFolder=True, onExists="merge")
+            "7z", ["a.txt"], autoFolder=True, onExists="merge",
+            overwrite="overwrite")
         self.assertEqual(status, 200, body)
         job = self.client.wait(body["job"]["id"])
         self.assertEqual(job["status"], "error", job)
-        blocker.unlink()
+        self.assertEqual(job.get("errorCode"), "type_conflict", job)
+        self.assertIn("同名文件夹", job.get("error", ""))
+        self.assertEqual((target / "a.txt" / "blocker.txt").read_bytes(), b"keep")
+        shutil.rmtree(target / "a.txt")
         status, body = self.client.call("/jobs/retry", {"id": job["id"]})
         self.assertEqual(status, 200, body)
         retried = self.client.wait(body["job"]["id"])
@@ -643,7 +700,9 @@ class PartialExtractHttpTests(unittest.TestCase):
         fresh = self.dest / "fresh-exception"
         status = self._controlled_extract(fresh, "raise")
         self.assertEqual(status["status"], "error", status)
-        self.assertIn("controlled engine read failure", status.get("error", ""))
+        self.assertRegex(status["error"], r"[一-鿿]")
+        self.assertNotIn("controlled engine read failure", status["error"])
+        self.assertIn("controlled engine read failure", status["errorDetail"])
         self.assertFalse(fresh.exists())
 
     def test_engine_exception_merge_removes_only_this_jobs_files(self):
@@ -655,7 +714,9 @@ class PartialExtractHttpTests(unittest.TestCase):
         (other / "output.bin").write_bytes(b"other")
         status = self._controlled_extract(merge, "raise")
         self.assertEqual(status["status"], "error", status)
-        self.assertIn("controlled engine read failure", status.get("error", ""))
+        self.assertRegex(status["error"], r"[一-鿿]")
+        self.assertNotIn("controlled engine read failure", status["error"])
+        self.assertIn("controlled engine read failure", status["errorDetail"])
         self.assertEqual((merge / "keep.txt").read_bytes(), b"keep")
         self.assertEqual((other / "output.bin").read_bytes(), b"other")
         self.assertFalse((merge / "partial.txt").exists())
@@ -670,6 +731,64 @@ class PartialExtractHttpTests(unittest.TestCase):
         self.assertEqual((merge / "keep.txt").read_bytes(), b"keep")
         self.assertFalse((merge / "partial.txt").exists())
         self.assertFalse((merge / "partial-dir").exists())
+
+
+class EngineDiagnosticTests(unittest.TestCase):
+    def test_crc_requires_error_record_not_filename_or_encrypted_error(self):
+        for log in (" 55% T CRC Failed.txt", "ERROR: Unknown : CRC Failed.txt"):
+            info = eng.diagnose_error(log, 2, operation="test")
+            self.assertNotEqual(info["code"], "archive_corrupt")
+            self.assertIn("校验失败", info["message"])
+            self.assertNotIn("保存位置", info["recovery"])
+        for kind in ("CRC Failed", "Data Error"):
+            log = f"  0%\x08\x08ERROR: {kind} in encrypted file. Wrong password? : a.txt"
+            self.assertEqual(eng.diagnose_error(log, 2, operation="test")["code"],
+                             "zip_password")
+            plain = f"  0%\x08\x08ERROR: {kind} : Wrong password.txt"
+            self.assertEqual(eng.diagnose_error(plain, 2, operation="test")["code"],
+                             "archive_corrupt")
+
+    def test_operation_specific_engine_failures(self):
+        for operation, label in (("compress", "压缩失败"), ("test", "校验失败"),
+                                 ("extract", "解压失败")):
+            with self.subTest(operation=operation):
+                result = eng.diagnose_error("ERROR: unrecognized failure", 2,
+                                            operation=operation)
+                self.assertIn(label, result["message"])
+                self.assertIn("unrecognized failure", result["detail"])
+                if operation != "extract":
+                    self.assertNotIn("解压", result["message"] + result["recovery"])
+
+    def test_input_failure_does_not_blame_destination(self):
+        for operation in ("extract", "compress", "test"):
+            fallback = eng.diagnose_error("ERROR: Cannot open archive : Permission denied",
+                                           2, operation=operation)
+            self.assertIn("读取来源", fallback["message"])
+            self.assertNotIn("写入", fallback["recovery"])
+            for eno, word in ((2, "已不存在"), (13, "权限")):
+                with self.subTest(operation=operation, errno=eno):
+                    result = eng.diagnose_error(
+                        f"ERROR: Cannot open archive : errno={eno} : failed : source.zip",
+                        2, operation=operation)
+                    self.assertIn(word, result["message"])
+                    self.assertIn("来源", result["message"])
+                    self.assertNotIn("目标", result["message"] + result["recovery"])
+                    self.assertEqual(result["target"], "source.zip")
+
+    def test_enotdir_requires_evidence_for_type_conflict(self):
+        with tempfile.TemporaryDirectory(dir=_LOCAL_TMP) as root:
+            blocker = Path(root) / "parent"
+            log = ("ERROR: Cannot create folder : errno=20 : Not a directory : "
+                   f"{blocker / 'child'}")
+            result = eng.diagnose_error(log, 2, dest=root)
+            self.assertEqual(result["code"], "not_dir")
+            self.assertNotIn("同名", result["message"])
+            blocker.write_bytes(b"keep")
+            result = eng.diagnose_error(log, 2, dest=root)
+            self.assertEqual(result["code"], "type_conflict")
+            self.assertEqual(result["target"], str(blocker))
+            self.assertIn("parent", result["message"])
+            self.assertEqual(blocker.read_bytes(), b"keep")
 
 
 def tearDownModule():

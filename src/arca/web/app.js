@@ -87,11 +87,12 @@ async function pick(kind, extra = {}) {
 }
 
 /* --------------------------------------------------------------------- api */
-async function api(path, body) {
+async function api(path, body, options = {}) {
   const res = await fetch('/api' + path, {
     method: body === undefined ? 'GET' : 'POST',
     headers: { 'X-Arca-Token': TOKEN, 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal: options.signal,
   });
   let data = null;
   try { data = await res.json(); } catch (_) { /* ignore */ }
@@ -106,9 +107,10 @@ async function api(path, body) {
 }
 
 /* ------------------------------------------------------------------- toast */
-function toast(message, kind = 'info', iconId = null) {
+function toast(message, kind = 'info', iconId = null, taskId = null) {
   const box = $('#toasts');
-  const existing = [...box.children].find((item) => item.dataset.message === message && item.dataset.kind === kind && !item.classList.contains('out'));
+  const existing = [...box.children].find((item) => item.dataset.message === message && item.dataset.kind === kind
+    && (item.dataset.taskId ?? null) === taskId && !item.classList.contains('out'));
   if (existing) {
     const count = Number(existing.dataset.count || 1) + 1;
     existing.dataset.count = String(count);
@@ -116,7 +118,7 @@ function toast(message, kind = 'info', iconId = null) {
     if (label) label.textContent = `${message} ×${count}`;
     return;
   }
-  while (box.children.length >= 3) box.firstElementChild.remove();
+  while (box.children.length >= 3) [...box.children].find((item) => !item.contains(document.activeElement)).remove();
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   el.dataset.message = message;
@@ -124,14 +126,29 @@ function toast(message, kind = 'info', iconId = null) {
   el.dataset.count = '1';
   const ic = iconId || (kind === 'ok' ? 'i-check-circle' : kind === 'err' ? 'i-alert' : 'i-info');
   el.innerHTML = `${icon(ic, 'ic')}<span class="toast-text">${esc(message)}</span>${kind === 'err' ? '<button class="toast-close" aria-label="关闭">×</button>' : ''}`;
+  if (taskId !== null) {
+    el.dataset.taskId = taskId;
+    const button = document.createElement('button');
+    button.className = 'toast-task';
+    button.textContent = '查看任务';
+    button.addEventListener('click', () => {
+      if ($('.sheet-back')) return;
+      el.remove();
+      openSubmittedTask(taskId);
+    });
+    el.insertBefore(button, el.querySelector('.toast-close'));
+  }
   // 容器是 polite；错误再叠加 assertive，让读屏立即播报而不排队。
   if (kind === 'err') el.setAttribute('role', 'alert');
   box.appendChild(el);
   if (kind === 'err') el.querySelector('.toast-close').addEventListener('click', () => el.remove());
-  setTimeout(() => {
+  function expire() {
+    if (!el.isConnected) return;
+    if (el.matches(':focus-within, :hover')) { setTimeout(expire, 1000); return; }
     el.classList.add('out');
     setTimeout(() => el.remove(), 260);
-  }, Math.min(6000, 2600 + message.length * 35));
+  }
+  setTimeout(expire, taskId !== null ? 6000 : Math.min(6000, 2600 + message.length * 35));
 }
 
 /* ------------------------------------------------------------------- state */
@@ -158,7 +175,13 @@ const state = {
        // 逻辑数据层：loaded 可超过 800 条，与渲染行数分离（冻结稿 §2.2）
        loaded: new Map(), complete: false, childIndex: new Map(), rootList: [],
        dirCount: 0, maxDepth: 0,
-       selSupported: false, busy: false, busyMsg: '' },
+       selSupported: false, busy: false, busyMsg: '',
+       // 完整目录请求生命周期：代次用来丢弃取消／切换归档后的迟到结果。
+       archiveSeq: 0, entriesReq: 0, entriesLoading: false, entriesError: '',
+       entriesController: null, entriesPromise: null,
+       directoryMode: 'browse', directoryQuery: '', showPacked: false,
+       directoryRev: 0, viewEntries: [], viewIndex: new Map(), viewKey: '',
+       windowKey: '', scrollRaf: 0 },
   jobStatus: {},
   pollTimer: 0,
   update: null,        // last engine-update check
@@ -681,7 +704,7 @@ const refreshTarget = debounce(async () => {
 
 /* ---------------------------------------------------------------- extract UI */
 function overHintText(mode) {
-  if (mode === 'overwrite') return '同名旧文件会被替换';
+  if (mode === 'overwrite') return '目标目录内的同名旧文件会被替换，无法撤销';
   if (mode === 'skip') return '保留旧文件，对应的新文件不写入';
   return '保留旧文件，新解出的文件自动换名写入';
 }
@@ -779,6 +802,12 @@ function coveringExclusion(c, n) {
 const DEPTH_CAP = { 1: 20000000, 2: 13200000, 3: 11500000, 4: 10300000, 5: 9800000 };
 /* 冻结稿 §2.2：L>5 拒绝该操作，不得套用未经验证的 L=5 系数 */
 const MAX_SUPPORTED_DEPTH = 5;
+
+/* 目录表：逻辑条目与 DOM 行分离，完整展开后只保留一屏窗口。 */
+const ENTRY_ROW_HEIGHT = 32;
+const MAX_DIRECTORY_ROWS = 80;
+const DIRECTORY_OVERSCAN = 8;
+const STICKY_HEADER_HEIGHT = 30;
 
 /* ------------------------------ 逻辑数据层 ------------------------------ */
 function isDirPath(p) {
@@ -944,15 +973,154 @@ function requiredLevels(c) {
  *   POST /api/entries { path, password } -> { ok, entries: [...], savedPasswordUsed }
  * 服务端从 T5 快照返回；同一密码上下文里已经列举过就不再跑 7zz。
  */
-async function ensureLoaded() {
+/**
+ * 完整目录请求：展开与选择预检共用同一份 in-flight promise。
+ * 成功只物化逻辑数据，不重绘、不展开；失败与取消都不改意图。
+ */
+function ensureLoaded() {
   const x = state.x;
-  try {
-    const r = await api('/entries', { path: x.path, password: x.pw });
-    ingestEntries(r.entries || [], true);
-    return true;
-  } catch (_) {
+  if (!x.path) return Promise.resolve(false);
+  if (x.complete) return Promise.resolve(true);
+  if (x.entriesPromise) return x.entriesPromise;
+  const archiveSeq = x.archiveSeq;
+  const request = ++x.entriesReq;
+  const path = x.path;
+  const password = x.pw;
+  const controller = new AbortController();
+  x.entriesController = controller;
+  x.entriesLoading = true;
+  x.entriesError = '';
+  const promise = api('/entries', { path, password }, { signal: controller.signal })
+    .then((r) => {
+      if (x.archiveSeq !== archiveSeq || x.entriesReq !== request || x.path !== path) return false;
+      ingestEntries(r.entries || [], true);
+      x.directoryRev += 1;
+      x.viewKey = '';
+      return true;
+    })
+    .catch((err) => {
+      if (x.archiveSeq !== archiveSeq || x.entriesReq !== request) return false;
+      x.entriesError = err && err.name === 'AbortError' ? '' : String((err && err.message) || err);
+      return false;
+    })
+    .finally(() => {
+      if (x.entriesReq !== request) return;
+      x.entriesLoading = false;
+      x.entriesController = null;
+      x.entriesPromise = null;
+    });
+  x.entriesPromise = promise;
+  return promise;
+}
+
+/** 取消只中断前端等待并让迟到结果过期；不声称终止后端列举。 */
+function cancelFullDirectory() {
+  const x = state.x;
+  x.entriesReq += 1;
+  if (x.entriesController) {
+    try { x.entriesController.abort(); } catch (_) { /* already gone */ }
+  }
+  x.entriesController = null;
+  x.entriesPromise = null;
+  x.entriesLoading = false;
+}
+
+async function loadFullDirectory({ expand = true } = {}) {
+  const x = state.x;
+  if (!x.path || x.error) return false;
+  // 先启动请求（ensureLoaded 会同步置 entriesLoading），再渲染，
+  // 否则“正在读取完整目录…／取消”这一帧永远不会出现。
+  const pending = ensureLoaded();
+  renderExtract();
+  const ok = await pending;
+  if (!ok) {
+    renderExtract();
     return false;
   }
+  if (expand) x.expanded = true;
+  renderExtract();
+  return true;
+}
+
+/** 只在 inspect／密码成功时摄取一次；渲染函数不得再改 complete。 */
+function acceptInspect(info) {
+  const x = state.x;
+  x.info = info;
+  ingestEntries((info && info.entries) || [], !!(info && !info.entriesTruncated));
+  x.directoryRev += 1;
+  x.viewKey = '';
+}
+
+/** 重置归档级目录状态：代次递增，旧请求与迟到响应全部失效。 */
+function resetArchiveDirectory() {
+  const x = state.x;
+  if (x.entriesController) {
+    try { x.entriesController.abort(); } catch (_) { /* already gone */ }
+  }
+  x.archiveSeq += 1;
+  x.entriesReq += 1;
+  x.entriesLoading = false;
+  x.entriesError = '';
+  x.entriesController = null;
+  x.entriesPromise = null;
+  x.directoryMode = 'browse';
+  x.directoryQuery = '';
+  x.showPacked = false;
+  x.directoryRev += 1;
+  x.viewEntries = [];
+  x.viewIndex = new Map();
+  x.viewKey = '';
+  // 搜索行/查询必须随归档上下文一起清空：隐藏行里的旧 query 不得泄漏到新密码会话。
+  const searchInput = $('#x-search-input');
+  if (searchInput) searchInput.value = '';
+  const filterCount = $('#x-filter-count');
+  if (filterCount) filterCount.textContent = '';
+  const searchRow = $('#x-search-row');
+  if (searchRow) searchRow.classList.add('hidden');
+  // 意图层与逻辑数据层保留原有重置语义。
+  x.clearedAll = false;
+  x.roots = new Set();
+  x.exceptions = new Set();
+  x.intentRev += 1;
+  x.opSeq = 0;
+  x.loaded = new Map();
+  x.childIndex = new Map();
+  x.rootList = [];
+  x.complete = false;
+  x.dirCount = 0;
+  x.maxDepth = 0;
+  x.busy = false;
+  x.busyMsg = '';
+  x.selSupported = false;
+}
+
+/**
+ * 密码上下文复位：一次新的密码验证（无论成功还是失败）都开启新的目录上下文，
+ * 旧 entries 请求、完整列表、搜索/平铺状态与 packed 列显隐都不得跨上下文泄漏。
+ * 只复位视图/请求状态，不动已输入密码、目标路径、记住密码选项与解压意图。
+ */
+function resetPasswordContextView(x) {
+  if (x.entriesController) {
+    try { x.entriesController.abort(); } catch (_) { /* already gone */ }
+  }
+  x.entriesReq += 1;
+  x.entriesController = null;
+  x.entriesPromise = null;
+  x.entriesLoading = false;
+  x.entriesError = '';
+  x.expanded = false;
+  // 新密码 = 新目录上下文：搜索/平铺/packed 状态不得跨密码泄漏。
+  x.directoryMode = 'browse';
+  x.directoryQuery = '';
+  x.showPacked = false;
+  x.windowKey = '';
+  // 搜索行/查询必须随密码上下文一起清空：隐藏行里的旧 query 不得泄漏到新密码会话。
+  const searchInput = $('#x-search-input');
+  if (searchInput) searchInput.value = '';
+  const filterCount = $('#x-filter-count');
+  if (filterCount) filterCount.textContent = '';
+  const searchRow = $('#x-search-row');
+  if (searchRow) searchRow.classList.add('hidden');
 }
 
 /**
@@ -1025,6 +1193,7 @@ function applyOp(op) {
 
 async function applyOpAsync(op, snap) {
   const x = state.x;
+  const wasComplete = x.complete;
   x.busy = true;
   x.busyMsg = '正在确认选择范围…';
   updateSelectionUI();
@@ -1046,6 +1215,12 @@ async function applyOpAsync(op, snap) {
   x.busy = false;
   x.busyMsg = '';
   updateSelectionUI();
+  // 预检可能刚物化了完整目录：只刷新页脚/按钮/选择，不重绘表格。
+  // 重绘会把用户刚刚聚焦的行换成新节点，activeElement 掉到 BODY。
+  if (!wasComplete && x.complete) {
+    updateDirectoryStatus();
+    updateSelectionUI();
+  }
 }
 
 /* ------------------------------ payload ------------------------------ */
@@ -1059,54 +1234,55 @@ function normalizeRootsList(roots) {
   return out;
 }
 
-function emit(d, out) {
+function emitIn(x, d, out) {
   const kids = directChildrenOf(d);
   if (!kids) throw new Error('内部不变式违例：emit 需要完整子层 ' + d);
   for (const c of kids) {
-    if (!hasSelectedWithinIn(state.x, c)) continue;
-    if (!isDirPath(c) || canEmitWholeIn(state.x, c)) out.push(c);
-    else emit(c, out);
+    if (!hasSelectedWithinIn(x, c)) continue;
+    if (!isDirPath(c) || canEmitWholeIn(x, c)) out.push(c);
+    else emitIn(x, c, out);
   }
 }
+function emit(d, out) { return emitIn(state.x, d, out); }
 
 /**
  * 精确下发集合。**不再触发网络或物化** —— 只消费预检已保证完整的数据；
  * 缺少完整层级视为内部不变式违例，不是提交后再次拒绝。
  */
-function selectionPayload() {
-  const x = state.x;
-  if (!x.selSupported) return null;
+function selectionPayloadIn(x) {
+  // 能力/完整性属于归档上下文，候选对象只携带意图层。
+  if (!state.x.selSupported) return null;
   const k = payloadCase(x);
   if (k === 'A') return null;
   if (k === 'B') return normalizeRootsList(x.roots);
-  if (!x.complete) throw new Error('内部不变式违例：情形 C 需要完整根层');
+  if (!state.x.complete) throw new Error('内部不变式违例：情形 C 需要完整根层');
   const out = [];
   for (const r of rootChildren()) {
     if (!hasSelectedWithinIn(x, r)) continue;
     if (!isDirPath(r) || canEmitWholeIn(x, r)) out.push(r);
-    else emit(r, out);
+    else emitIn(x, r, out);
   }
   return out;
 }
+function selectionPayload() { return selectionPayloadIn(state.x); }
 
 /** 计数口径（冻结稿 §1.5）：payload 节点数 N + 未展开目录数 M。 */
-function selectionCounts() {
-  const x = state.x;
-  if (!x.selSupported) return null;
+function selectionCountsIn(x) {
+  if (!state.x.selSupported) return null;
   if (payloadCase(x) === 'A') return { whole: true, n: 0, m: 0 };
   let list;
-  try { list = selectionPayload(); } catch (_) { return null; }
+  try { list = selectionPayloadIn(x); } catch (_) { return null; }
   const m = list.filter((p) => isDirPath(p) && !directChildrenOf(p)).length;
   return { whole: false, n: list.length, m };
 }
+function selectionCounts() { return selectionCountsIn(state.x); }
 
 /**
  * 主按钮计数：选中条目数（文件选中 + 目录可整棵下发）。
  * 与 payload 长度不同 —— payload 会剔除被祖先目录覆盖的后代，
  * 而按钮要显示用户视角的「选了几个条目」。半选父目录不计入。
  */
-function selectedEntryCount() {
-  const x = state.x;
+function selectedEntryCountIn(x) {
   let n = 0;
   for (const p of x.loaded.keys()) {
     if (isDirPath(p)) { if (canEmitWholeIn(x, p)) n += 1; }
@@ -1114,6 +1290,7 @@ function selectedEntryCount() {
   }
   return n;
 }
+function selectedEntryCount() { return selectedEntryCountIn(state.x); }
 
 function resetIntent() {
   const x = state.x;
@@ -1154,14 +1331,26 @@ function updateSelectionUI() {
       + (counts.m > 0 ? ` · 含 ${counts.m} 个未展开目录（整棵子树计入）` : '');
   }
   const allBox = $('#x-sel-all');
+  const flat = x.directoryMode === 'flat' && searchSupported();
   if (allBox) {
-    const whole = supported && counts && counts.whole;
-    allBox.checked = !!whole;
-    allBox.indeterminate = supported && !!counts && !counts.whole && counts.n > 0;
-    allBox.disabled = !supported || x.busy;
-    // 全选框的 indeterminate 需覆盖「有选中但非全部」且含未展开目录的情形
-    if (supported && !whole && counts && counts.n > 0) allBox.indeterminate = true;
+    if (flat) {
+      // 平铺模式：表头语义是「所有匹配项」，不是整包。
+      const stats = matchedSelectionStats();
+      allBox.checked = stats.matched > 0 && stats.matchedSelected === stats.matched;
+      allBox.indeterminate = stats.matchedSelected > 0 && stats.matchedSelected < stats.matched;
+      allBox.disabled = !supported || x.busy || stats.matched === 0;
+      allBox.setAttribute('aria-label', '选择所有匹配项');
+    } else {
+      const whole = supported && counts && counts.whole;
+      allBox.checked = !!whole;
+      allBox.indeterminate = supported && !!counts && !counts.whole && counts.n > 0;
+      allBox.disabled = !supported || x.busy;
+      allBox.setAttribute('aria-label', '全选所有条目');
+    }
   }
+  const selAllBtn = $('#x-sel-all-btn');
+  if (selAllBtn) selAllBtn.textContent = flat ? '选择匹配项' : '全选';
+  $('#x-sel-clear').textContent = flat ? '清空全部选择' : '清空选择';
   if (supported) {
     // 三态由意图谓词派生，不遍历 map —— 避免 O(行数 × map)。
     // 冻结稿 §1.5：全选 = canEmitWhole；半选 = hasSelectedWithin && !canEmitWhole；
@@ -1182,10 +1371,12 @@ function updateSelectionUI() {
   const start = $('#x-start');
   if (supported) {
     // 按钮计数 = 选中条目数（半选父目录不计入），保持改造前语义。
-    // §1.5 的「整包解压」只针对 #x-sel-count，不改主按钮文案。
+    // A11：目录截断时，已加载数不能代表整包请求范围。
+    const truncatedWhole = counts?.whole && !x.complete && info.entriesTruncated > 0;
     const n = selectedEntryCount();
     start.disabled = n === 0 || !!x.error || x.busy;
-    start.innerHTML = `解压选中 ${n} 项<kbd>⌘↵</kbd>`;
+    const label = truncatedWhole ? '解压整个归档' : `解压选中 ${n} 项`;
+    start.innerHTML = `${label}<kbd>⌘↵</kbd>`;
   } else {
     start.disabled = !x.info || !!x.error;
     start.innerHTML = '开始解压<kbd>⌘↵</kbd>';
@@ -1212,6 +1403,389 @@ function selectAllEntries(on) {
   applyOp({ type: on ? 'selectAll' : 'clearAll' });
 }
 
+
+/* ------------------------ 目录窗口：逻辑视图与有界 DOM ------------------------ */
+function directoryOrdered() {
+  const entries = Array.from(state.x.loaded.values());
+  const AD = window.ArcaDirectory;
+  if (!AD) return entries;
+  return state.x.directoryMode === 'flat'
+    ? AD.filterEntries(entries, state.x.directoryQuery)
+    : AD.orderedEntries(entries);
+}
+
+/** 稀疏缓存：archiveSeq/directoryRev/mode/query 变化时才重建逻辑视图。 */
+function rebuildDirectoryView() {
+  const x = state.x;
+  const key = `${x.archiveSeq}|${x.directoryRev}|${x.directoryMode}|${x.directoryQuery}`;
+  if (key !== x.viewKey) {
+    x.viewEntries = directoryOrdered();
+    x.viewIndex = new Map(x.viewEntries.map((e, i) => [normEntry(e.path), i]));
+    x.viewKey = key;
+    x.windowKey = '';
+  }
+  return x.viewEntries;
+}
+
+function directoryRange(total) {
+  const wrap = $('#x-table-wrap');
+  const viewportHeight = wrap ? Math.max(ENTRY_ROW_HEIGHT, wrap.clientHeight) : 300;
+  const AD = window.ArcaDirectory;
+  if (!AD) {
+    const count = Math.min(MAX_DIRECTORY_ROWS, total);
+    return { start: 0, end: count, topPad: 0,
+             bottomPad: (total - count) * ENTRY_ROW_HEIGHT };
+  }
+  return AD.windowRange({
+    total,
+    scrollTop: wrap ? wrap.scrollTop : 0,
+    viewportHeight,
+    rowHeight: ENTRY_ROW_HEIGHT,
+    maxRows: MAX_DIRECTORY_ROWS,
+    overscan: DIRECTORY_OVERSCAN,
+  });
+}
+
+function entryColumnCount() {
+  return state.x.showPacked ? 5 : 4;
+}
+
+/** 压缩后大小列的唯一列数与显隐同步点。
+ *
+ * 表头、数据行、loading/empty/error 占位行和上下 spacer 都从这里取列数；
+ * 只切 class 与已有占位格的 colspan，不重建行，因此焦点、滚动窗口和选择
+ * 意图（以及真实 /api/extract payload）都不受影响。
+ */
+function syncPackedColumn() {
+  const x = state.x;
+  const table = document.querySelector('#x-table')?.closest('table');
+  const show = !!(x.showPacked && x.path);
+  if (table) table.classList.toggle('show-packed', show);
+  const toggle = $('#x-packed-toggle');
+  if (toggle) {
+    toggle.classList.toggle('hidden', !x.path);
+    toggle.setAttribute('aria-pressed', String(show));
+    toggle.textContent = show ? '隐藏压缩后大小' : '显示压缩后大小';
+  }
+  const count = show ? 5 : 4;
+  document.querySelectorAll('#x-table td[colspan]').forEach((td) => {
+    td.setAttribute('colspan', String(count));
+  });
+}
+
+function directorySpacer(height) {
+  return `<tr aria-hidden="true" class="virtual-spacer"><td colspan="${entryColumnCount()}" style="height:${height}px;padding:0;border:0"></td></tr>`;
+}
+
+/** 条目级 packed 只在这里解释；— 表示未知，0 B 是合法真实值。 */
+function packedCellText(entry) {
+  const AD = window.ArcaDirectory;
+  const packed = AD ? AD.packedValue(entry, state.x.info) : null;
+  return packed === null ? '—' : fmtSize(packed);
+}
+
+function entryRowHtml(entry, logicalIndex) {
+  const x = state.x;
+  const path = normEntry(entry.path);
+  const on = x.selSupported && isSelectedIn(x, path);
+  return `
+    <tr data-entry="${esc(entry.path)}" tabindex="0" class="${on ? 'is-selected' : ''}"
+        aria-selected="${on ? 'true' : 'false'}" aria-rowindex="${logicalIndex + 2}">
+      <td class="selcol"><input type="checkbox" class="row-sel" tabindex="-1"
+          aria-label="选择 ${esc(entry.path)}" ${on ? 'checked' : ''}></td>
+      <td class="name ${entry.isDir ? 'dir' : ''}" title="${esc(entry.path)}">${icon(entry.isDir ? 'i-folder' : 'i-file', 'lock-ic')} ${esc(entry.path)}</td>
+      <td class="num">${entry.isDir ? '—' : fmtSize(entry.size)}</td>
+      <td class="num packedcol">${packedCellText(entry)}</td>
+      <td>${esc((entry.modified || '').slice(5).replace('T', ' ')) || '—'}</td>
+    </tr>`;
+}
+
+function updateDirectoryAria(total) {
+  const tbody = $('#x-table');
+  const table = tbody && tbody.closest('table');
+  if (table) table.setAttribute('aria-rowcount', String(Math.max(1, total + 1)));
+}
+
+/**
+ * 只刷新页脚区间与展开按钮：窗口滚动、完整目录物化后调用。
+ * 不碰 #x-table 行，因此不会替换当前焦点行。
+ */
+function setStatusText(id, text) {
+  const el = $(id);
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
+function updateDirectoryStatus() {
+  const x = state.x;
+  if (!x.path || x.loading) return;
+  if (x.error) {
+    $('#x-show-all').classList.add('hidden');
+    $('#x-entries-cancel').classList.add('hidden');
+    setStatusText('#x-more', '目录读取失败');
+    return;
+  }
+  const info = x.info || {};
+  const locked = !!info.needsPassword && !(info.entries || []).length;
+  if (locked) return;
+
+  const loadedEntries = Array.from(x.loaded.values());
+  const rows = loadedEntries.filter((e) => !e.isDir);
+  const dirs = loadedEntries.filter((e) => e.isDir);
+  const entries = [...dirs, ...rows];
+  const truncated = x.complete ? 0 : (info.entriesTruncated || 0);
+  const needsFull = truncated > 0 && !x.complete;
+
+  const more = $('#x-show-all');
+  more.classList.toggle('hidden', x.entriesLoading || x.expanded
+    || (!needsFull && entries.length <= 200));
+  more.textContent = needsFull ? '加载完整目录' : `显示全部 ${entries.length} 条`;
+  $('#x-entries-cancel').classList.toggle('hidden', !x.entriesLoading);
+
+  if (x.entriesLoading) {
+    setStatusText('#x-more', '正在读取完整目录…');
+    return;
+  }
+  if (x.entriesError) {
+    setStatusText('#x-more', `读取完整目录失败：${x.entriesError}`);
+    return;
+  }
+  if (x.expanded && x.directoryMode === 'flat' && x.complete) {
+    // 平铺筛选：页脚必须同时披露匹配数、匹配内选中数、筛选外仍选数。
+    // 统计只依赖窗口外的逻辑视图；滚动不改变它。
+    const view = rebuildDirectoryView();
+    const stats = matchedSelectionStats();
+    setStatusText('#x-filter-count',
+      `匹配 ${stats.matched} 项 · 已选 ${stats.matchedSelected} 项 · 筛选外仍选 ${stats.outsideSelected} 项`);
+    if (!view.length) {
+      setStatusText('#x-more', '共 0 条');
+      return;
+    }
+    const range = directoryRange(view.length);
+    setStatusText('#x-more',
+      `显示 ${range.start + 1}–${range.end}/${view.length} 条`
+      + (stats.matchedSelected ? ` · 匹配内已选 ${stats.matchedSelected} 项` : ''));
+    return;
+  }
+  if (x.expanded) {
+    const view = rebuildDirectoryView();
+    const range = directoryRange(view.length);
+    setStatusText('#x-more', `${rows.length} 个文件 · ${dirs.length} 个文件夹 · 共 ${view.length} 条`
+      + (view.length > (range.end - range.start)
+        ? ` · 显示 ${range.start + 1}–${range.end}/${view.length} 条` : ''));
+    return;
+  }
+  setStatusText('#x-more', `${rows.length} 个文件 · ${dirs.length} 个文件夹`
+    + (entries.length > 200 && !truncated
+      ? ` · 共 ${entries.length} 条 · 已显示 200 条` : '')
+    + (truncated > 0 ? ` · 另有 ${truncated} 条未返回（后端列表上限）` : ''));
+}
+
+/** 只重绘当前窗口；spacer 维持逻辑总高度，真实行数最多 MAX_DIRECTORY_ROWS。 */
+function renderDirectoryRows(force = false) {
+  const x = state.x;
+  if (!x.expanded || x.loading || x.error) return false;
+  const view = rebuildDirectoryView();
+  if (!view.length) {
+    x.windowKey = 'empty';
+    const empty = x.directoryMode === 'flat'
+      ? `<tr><td colspan="${entryColumnCount()}" style="padding:22px 16px;color:var(--ink-3)">没有匹配项，<button class="btn quiet" id="x-search-clear">清空搜索</button></td></tr>`
+      : `<tr><td colspan="${entryColumnCount()}" style="padding:22px 16px;color:var(--ink-3)">空归档</td></tr>`;
+    $('#x-table').innerHTML = empty;
+    updateDirectoryAria(0);
+    updateDirectoryStatus();
+    updateSelectionUI();
+    syncPackedColumn();
+    return true;
+  }
+  const range = directoryRange(view.length);
+  const key = `${range.start}:${range.end}`;
+  if (!force && key === x.windowKey) return false;
+  x.windowKey = key;
+  const html = [directorySpacer(range.topPad)];
+  for (let i = range.start; i < range.end; i += 1) html.push(entryRowHtml(view[i], i));
+  html.push(directorySpacer(range.bottomPad));
+  $('#x-table').innerHTML = html.join('');
+  updateDirectoryAria(view.length);
+  updateDirectoryStatus();
+  // 窗口重绘后恢复目录行的三态与表头状态；只 patch，不重建焦点行。
+  updateSelectionUI();
+  return true;
+}
+
+function onDirectoryScroll() {
+  const x = state.x;
+  if (!x.expanded || x.scrollRaf) return;
+  x.scrollRaf = requestAnimationFrame(() => {
+    x.scrollRaf = 0;
+    // Resizing or scrolling can replace the focused row. Never scroll it
+    // back into view or move focus from another control.
+    const row = document.activeElement?.closest('#x-table tr[data-entry]');
+    if (renderDirectoryRows() && row && document.activeElement === document.body) {
+      const replacement = Array.from($('#x-table').querySelectorAll('tr[data-entry]'))
+        .find(el => el.dataset.entry === row.dataset.entry);
+      replacement?.focus({ preventScroll: true });
+    }
+  });
+}
+
+/** 键盘跨窗口：按逻辑序号移动，先把目标滚进视口再聚焦。 */
+function focusEntryByOffset(delta) {
+  const x = state.x;
+  const view = rebuildDirectoryView();
+  if (!view.length) return;
+  const active = document.activeElement && document.activeElement.closest
+    ? document.activeElement.closest('#x-table tr[data-entry]') : null;
+  const current = active ? x.viewIndex.get(normEntry(active.dataset.entry)) : -1;
+  const base = (current == null) ? (delta > 0 ? -1 : 0) : current;
+  const next = Math.max(0, Math.min(view.length - 1, base + delta));
+  const wrap = $('#x-table-wrap');
+  if (wrap) {
+    const top = next * ENTRY_ROW_HEIGHT;
+    if (top < wrap.scrollTop + STICKY_HEADER_HEIGHT) {
+      wrap.scrollTop = Math.max(0, top - STICKY_HEADER_HEIGHT);
+    } else if (top + ENTRY_ROW_HEIGHT > wrap.scrollTop + wrap.clientHeight) {
+      wrap.scrollTop = top + ENTRY_ROW_HEIGHT - wrap.clientHeight;
+    }
+  }
+  renderDirectoryRows(true);
+  const target = normEntry(view[next].path);
+  const row = $$('#x-table tr[data-entry]')
+    .find((tr) => normEntry(tr.dataset.entry) === target);
+  if (row) row.focus({ preventScroll: true });
+}
+
+/* --------------------- 临时搜索／平铺与匹配选择（Task 4） --------------------- */
+let directorySearchTimer = 0;
+let matchedStatsCache = { key: '', value: null };
+
+function searchSupported() {
+  const x = state.x;
+  return !!(window.ArcaDirectory
+    && ArcaDirectory.supportsSearch(x.info || {}, x.complete));
+}
+
+/** 当前平铺视图中的全部匹配路径（浏览模式无人调用）。 */
+function matchedPaths() {
+  const x = state.x;
+  if (x.directoryMode !== 'flat') return [];
+  return rebuildDirectoryView().map((e) => normEntry(e.path));
+}
+
+/** M = 匹配内已选（文件 + 可整树下发目录），H = 全部已选 − M（不为负）。 */
+function matchedSelectionStats(candidate) {
+  const c = candidate || state.x;
+  if (!candidate) {
+    const key = `${state.x.archiveSeq}|${state.x.viewKey}|${state.x.intentRev}`;
+    if (matchedStatsCache.key === key) return matchedStatsCache.value;
+  }
+  const matches = matchedPaths();
+  let matchedSelected = 0;
+  for (const p of matches) {
+    if (isDirPath(p)) { if (canEmitWholeIn(c, p)) matchedSelected += 1; }
+    else if (isSelectedIn(c, p)) matchedSelected += 1;
+  }
+  const total = selectedEntryCountIn(c);
+  const value = { matched: matches.length, matchedSelected,
+                  outsideSelected: Math.max(0, total - matchedSelected) };
+  if (!candidate) matchedStatsCache = { key: `${state.x.archiveSeq}|${state.x.viewKey}|${state.x.intentRev}`, value };
+  return value;
+}
+
+function openDirectorySearch() {
+  const x = state.x;
+  if (!searchSupported() || x.loading || x.error) return;
+  x.directoryMode = 'flat';
+  x.directoryQuery = '';
+  x.expanded = true;
+  x.windowKey = '';
+  $('#x-search-row').classList.remove('hidden');
+  const input = $('#x-search-input');
+  if (input) input.value = '';
+  const wrap = $('#x-table-wrap');
+  if (wrap) wrap.scrollTop = 0;
+  renderDirectoryRows(true);
+  if (input) input.focus();
+}
+
+function closeDirectorySearch(restoreFocus = true) {
+  const x = state.x;
+  if (x.directoryMode !== 'flat') return;
+  x.directoryMode = 'browse';
+  x.directoryQuery = '';
+  x.windowKey = '';
+  $('#x-search-row').classList.add('hidden');
+  setStatusText('#x-filter-count', '');
+  const input = $('#x-search-input');
+  if (input) input.value = '';
+  const wrap = $('#x-table-wrap');
+  if (wrap) wrap.scrollTop = 0;
+  renderDirectoryRows(true);
+  if (restoreFocus) $('#x-search-open').focus();
+}
+
+function applyDirectoryQuery(query) {
+  const x = state.x;
+  if (x.directoryMode !== 'flat') return;
+  const next = String(query || '');
+  if (next === x.directoryQuery) return;
+  x.directoryQuery = next;
+  x.viewKey = '';
+  x.windowKey = '';
+  const wrap = $('#x-table-wrap');
+  if (wrap) wrap.scrollTop = 0;
+  renderDirectoryRows(true);
+}
+
+/** 在候选意图上逐条模拟匹配项，归并成一次 payload 后只 commit 一次。 */
+function selectMatchedEntries() {
+  const x = state.x;
+  if (!x.complete || !searchSupported() || x.busy || !x.selSupported) return;
+  const cap = capCheck();
+  if (!cap.ok) {
+    // 表头点击已先改变 DOM checked；拒绝时必须按未变的选择意图恢复三态。
+    updateSelectionUI();
+    toast(cap.reason === 'L>5'
+      ? '目录嵌套超过 5 层，暂不支持部分选择；可选整个目录或整包解压'
+      : `该选择需加载 ${cap.dirs} 个目录 × ${cap.size} 个条目，超出当前上限；可选整个目录或整包解压`, 'err');
+    return;
+  }
+  const paths = matchedPaths();
+  if (!paths.length) return;
+  const snap = { rev: x.intentRev, opSeq: ++x.opSeq };
+  let next = cloneIntent(x);
+  try {
+    for (const p of paths) next = simulate({ type: 'check', path: p }, next);
+  } catch (_) {
+    updateSelectionUI();
+    toast('目录结构不完整，选择未变更', 'err');
+    return;
+  }
+  const payload = selectionPayloadIn(next);
+  if (payload && payload.length > 1000) {
+    updateSelectionUI();
+    toast(`选择匹配项需要 ${payload.length} 个条目，超过一次 1000 个的上限；可改选整个目录后重试`, 'err');
+    return;
+  }
+  if (!commit(next, snap)) return;
+  updateSelectionUI();
+  updateDirectoryStatus();
+}
+
+function deselectMatchedEntries() {
+  const x = state.x;
+  if (!x.complete || x.busy) return;
+  const paths = matchedPaths();
+  if (!paths.length) return;
+  const snap = { rev: x.intentRev, opSeq: ++x.opSeq };
+  let next = cloneIntent(x);
+  try {
+    for (const p of paths) next = simulate({ type: 'uncheck', path: p }, next);
+  } catch (_) { return; }
+  if (!commit(next, snap)) return;
+  updateSelectionUI();
+  updateDirectoryStatus();
+}
+
 function renderExtract() {
   const x = state.x;
   const panel = $('#x-panel');
@@ -1222,17 +1796,27 @@ function renderExtract() {
   // leaving a screenful of dead air below it.
   $('#view-extract').classList.toggle('is-empty', !has);
   $('#x-error').classList.toggle('hidden', !x.error);
+  setStatusText('#x-error-text', x.error || '');
+  if (!x.error || x.error !== x.passwordAlert) {
+    x.passwordAlert = null;
+    setStatusText('#x-error-live', x.error || '');
+  }
   $('#x-show-all').classList.add('hidden');
+  $('#x-entries-cancel').classList.add('hidden');
+  $('#x-search-open').classList.add('hidden');
+  $('#x-search-row').classList.add('hidden');
   if (!has || x.loading || x.error) x.expanded = false;
 
   if (!has) {
     $('#x-start').innerHTML = '开始解压<kbd>⌘↵</kbd>';
     $('#x-start').disabled = true;
     setSelColumn(false);
+    syncPackedColumn();
     return;
   }
   const info = x.info || {};
   const locked = !!info.needsPassword && !(info.entries || []).length;
+  panel.classList.toggle('directory-unavailable', !!(locked || x.error || x.loading));
   $('#x-name').textContent = baseName(x.path);
   $('#x-path').textContent = midEllipsis(shortPath(dirName(x.path)), 40);
   $('#x-fmt').textContent = info.label || '—';
@@ -1246,24 +1830,29 @@ function renderExtract() {
   $('#x-ratio').textContent = info.ratio ? `压缩率 ${Math.round(100 / Math.max(1, info.ratio))}%` : '';
   $('#x-pw-row').classList.toggle('hidden', !(info.needsPassword || info.encrypted));
   $('#x-remember').setAttribute('aria-checked', String(x.remember));
-  $('#x-pw-status').textContent = x.error && (x.pw || info.savedPasswordUsed)
-    ? '密码可能不正确，可在设置中清除后重新保存'
-    : x.remember ? '密码可能不正确；保存后可在设置中删除重存'
-      : info.savedPasswordUsed ? '已使用记住的密码' : '';
+  // 密码上下文里的失败文案要区分来源：只有记住的密码自动解锁失败才提示
+  // 去设置清除；手输密码错误提示重新输入，不再误导用户去设置里清记录。
+  const passwordInvalid = !!(x.error && (info.needsPassword || info.encrypted || x.pw));
+  if ($('#x-pw')) $('#x-pw').setAttribute('aria-invalid', String(passwordInvalid));
+  // Only the persistent alert announces failures; the field description is for guidance.
+  $('#x-pw-status').textContent = x.error ? ''
+    : info.savedPasswordUsed ? '已使用记住的密码'
+      : x.remember ? '解压或校验成功后，将输入的密码保存到本机钥匙串' : '';
 
   if (x.loading) {
-    $('#x-table').innerHTML = `<tr><td colspan="4" style="padding:22px 16px;color:var(--ink-3)">正在读取目录…</td></tr>`;
+    $('#x-table').innerHTML = `<tr><td colspan="${entryColumnCount()}" style="padding:22px 16px;color:var(--ink-3)">正在读取目录…</td></tr>`;
     $('#x-more').textContent = '';
     $('#x-outhint').textContent = '读取中…';
     $('#x-start').innerHTML = '开始解压<kbd>⌘↵</kbd>';
     $('#x-start').disabled = true;
     setSelColumn(false);
+    syncPackedColumn();
     return;
   }
 
   if (locked) {
     $('#x-table').innerHTML = `
-      <tr><td colspan="4" style="padding:26px 16px;text-align:center;color:var(--ink-3)">
+      <tr><td colspan="${entryColumnCount()}" style="padding:26px 16px;text-align:center;color:var(--ink-3)">
         <div style="display:flex;align-items:center;justify-content:center;gap:8px">
           ${icon('i-lock', 'lock-ic')} 目录已加密 — 输入密码后可查看内容
         </div>
@@ -1274,6 +1863,7 @@ function renderExtract() {
     $('#x-start').innerHTML = '开始解压<kbd>⌘↵</kbd>';
     $('#x-start').disabled = !x.pw;
     setSelColumn(false);
+    syncPackedColumn();
     $('#x-dest-text').textContent = x.dest ? midEllipsis(shortPath(x.dest), 34) : '与压缩包同目录';
     $('#x-folder').setAttribute('aria-checked', String(x.autoFolder));
     $('#x-over').value = x.overwrite;
@@ -1283,39 +1873,42 @@ function renderExtract() {
     return;
   }
 
-  // 列表未被后端截断时，已加载数据就是完整数据，无需网络即可满足情形 C。
-  // 已通过物化取得完整数据时不得被这次重绘覆盖回 false（否则预检会重复拉取）。
-  const alreadyComplete = x.complete;
-  ingestEntries(info.entries || [], alreadyComplete || !info.entriesTruncated);
   x.selSupported = partialSupported(info);
   if (!x.selSupported) resetIntent();
   setSelColumn(x.selSupported);
 
-  const rows = (info.entries || []).filter((e) => !e.isDir);
-  const dirs = (info.entries || []).filter((e) => e.isDir);
-  const entries = x.error ? [] : [...dirs, ...rows];
-  const show = x.expanded ? entries : entries.slice(0, 200);
-  const more = $('#x-show-all');
-  more.classList.toggle('hidden', entries.length <= show.length);
-  more.textContent = `显示全部 ${entries.length} 条`;
-  $('#x-table').innerHTML = show.length ? show.map((e) => {
-    const on = x.selSupported && isSelectedIn(x, normEntry(e.path));
-    return `
-    <tr data-entry="${esc(e.path)}" tabindex="0" class="${on ? 'is-selected' : ''}"
-        aria-selected="${on ? 'true' : 'false'}">
-      <td class="selcol"><input type="checkbox" class="row-sel" tabindex="-1"
-          aria-label="选择 ${esc(e.path)}" ${on ? 'checked' : ''}></td>
-      <td class="name ${e.isDir ? 'dir' : ''}">${icon(e.isDir ? 'i-folder' : 'i-file', 'lock-ic')} ${esc(e.path)}</td>
-      <td class="num">${e.isDir ? '—' : fmtSize(e.size)}</td>
-      <td>${esc((e.modified || '').slice(5).replace('T', ' ')) || '—'}</td>
-    </tr>`;
-  }).join('') : `<tr><td colspan="4" style="padding:22px 16px;color:var(--ink-3)">${x.error ? '无法读取目录' : '空归档'}</td></tr>`;
+  // 搜索入口只在完整列表已物化且格式支持时出现；zst/tar.zst/single 永不开放。
+  const canSearch = !x.error && !!(window.ArcaDirectory
+    && ArcaDirectory.supportsSearch(info, x.complete));
+  if (!canSearch) {
+    x.directoryMode = 'browse';
+    x.directoryQuery = '';
+  }
+  $('#x-search-open').classList.toggle('hidden', !canSearch);
+  $('#x-search-row').classList.toggle('hidden', !canSearch || x.directoryMode !== 'flat');
+  const searchInput = $('#x-search-input');
+  if (searchInput && searchInput.value !== x.directoryQuery) searchInput.value = x.directoryQuery;
 
-  const truncated = info.entriesTruncated || 0;
-  $('#x-more').textContent = x.error ? '目录读取失败'
-    : `${rows.length} 个文件 · ${dirs.length} 个文件夹`
-      + (show.length < entries.length ? ` · 已显示 ${show.length} 条` : '')
-      + (truncated > 0 ? ` · 另有 ${truncated} 条未返回（后端列表上限）` : '');
+  const loadedEntries = Array.from(x.loaded.values());
+  const rows = loadedEntries.filter((e) => !e.isDir);
+  const dirs = loadedEntries.filter((e) => e.isDir);
+  const entries = x.error ? [] : [...dirs, ...rows];
+
+  if (x.expanded && !x.error) {
+    // 窗口统一由 renderDirectoryRows 负责：重绘窗口并同步页脚区间。
+    renderDirectoryRows(true);
+  } else {
+    x.windowKey = '';
+    const show = entries.slice(0, 200);
+    const placeholder = x.error
+      ? (info.encrypted ? '输入正确密码后查看目录' : '无法读取目录')
+      : '空归档';
+    $('#x-table').innerHTML = show.length ? show.map((e, i) => entryRowHtml(e, i)).join('')
+      : `<tr><td colspan="${entryColumnCount()}" style="padding:22px 16px;color:var(--ink-3)">${placeholder}</td></tr>`;
+    updateDirectoryAria(show.length);
+    updateDirectoryStatus();
+  }
+
   $('#x-dest-text').textContent = x.dest ? midEllipsis(shortPath(x.dest), 34) : '与压缩包同目录';
   $('#x-folder').setAttribute('aria-checked', String(x.autoFolder));
   $('#x-over').value = x.overwrite;
@@ -1326,8 +1919,10 @@ function renderExtract() {
   const cnt = x.selSupported ? selectionCounts() : null;
   const sel = !cnt ? '' : cnt.whole ? ' · 整包'
     : ` · 已选 ${cnt.n} 项` + (cnt.m > 0 ? `（含 ${cnt.m} 个未展开目录）` : '');
-  $('#x-outhint').textContent = x.error ? '无法解压该文件'
-    : `${info.needsPassword ? '需要密码' : '无需密码'} · 重名 ${({ rename: '自动改名', overwrite: '覆盖', skip: '跳过' })[x.overwrite]}${sel}`;
+  $('#x-outhint').textContent = x.error
+    ? (info.encrypted ? '输入正确密码后可查看并解压' : '无法解压该文件')
+    : `${info.encrypted || info.needsPassword ? '解压内容需要密码' : '无需密码'} · 重名 ${({ rename: '自动改名', overwrite: '覆盖', skip: '跳过' })[x.overwrite]}${sel}`;
+  syncPackedColumn();
 }
 
 function finalDest() {
@@ -1356,6 +1951,8 @@ function jobSub(job) {
   if (job.status === 'queued') return '等待中 · 前面还有任务';
   if (job.status === 'done') {
     const bits = [];
+    if (job.savingPassword) bits.push('正在保存密码…');
+    else if (job.passwordSaveFailed) bits.push('密码未保存');
     if (job.result && job.result.parts > 1) bits.push(`${job.result.parts} 个分卷`);
     if (job.sizeText) bits.push(job.sizeText);
     if (job.result && job.result.ratio > 1) bits.push(`压缩比 ${job.result.ratio}:1`);
@@ -1371,16 +1968,28 @@ function jobSub(job) {
   }
   if (job.status === 'error') {
     // 一句可理解的原因放主行；长错误收进可聚焦的「详情」，不铺满卡片。
-    const raw = String(job.error || '失败');
+    const reason = String(job.error || '失败');
+    // 服务端会带结构化 errorCode / errorRecovery；旧服务或直接提交的任务没有
+    // 这些字段时保留原来的关键词回退，文案不变。
+    const recovery = job.errorRecovery
+      || (/空间不足|磁盘已满|no space/i.test(reason) ? '请释放空间或更换目标后再试'
+        : /权限|只读|不可写|permission|read.only/i.test(reason) ? '请选择可写的目标目录'
+          : /卷已|断开|不存在|no such file/i.test(reason) ? '请重新连接磁盘并确认来源与目标路径' : '');
+    const raw = recovery ? reason.trimEnd().replace(/([^。！？.!?])$/, '$1。') + recovery : reason;
     const short = raw.length > 72 ? raw.slice(0, 72) + '…' : raw;
-    const detail = raw.length > 72 || job.srcPath || job.destPath
+    const tech = String(job.errorDetail || '');
+    const target = String(job.errorTarget || '');
+    const showTarget = target && target !== job.destPath;
+    const detail = raw.length > 72 || job.srcPath || job.destPath || tech || showTarget
       ? `<details class="job-err"><summary tabindex="0" aria-label="展开任务详情">详情</summary>`
         + `<div>${esc(raw)}${job.srcPath ? `<br>来源：${esc(job.srcPath)}` : ''}`
-        + `${job.destPath ? `<br>输出：${esc(job.destPath)}` : ''}</div></details>`
+        + `${job.destPath ? `<br>输出：${esc(job.destPath)}` : ''}`
+        + `${showTarget ? `<br>目标：${esc(target)}` : ''}`
+        + `${tech ? `<br>技术详情：${esc(tech)}` : ''}</div></details>`
       : '';
     return `<span style="color:var(--err)">${esc(short)}</span>${detail}`;
   }
-  return '已取消';
+  return job.kind === 'extract' ? '已取消，部分文件可能已写入，请检查目标目录' : '已取消';
 }
 
 /* The queue re-renders on every poll (450 ms while something runs).  Replacing
@@ -1419,6 +2028,10 @@ function retryHint(job) {
 
 function jobActions(job) {
   const actions = [];
+  if (job.savingPassword) return actions;
+  if (job.status === 'done' && job.passwordSaveFailed) {
+    actions.push(`<button class="btn ghost" data-save-password="${esc(job.id)}" title="仅重试保存密码，不重复执行任务">重试保存密码</button>`);
+  }
   if (job.status === 'running' || job.status === 'queued') {
     const hint = cancelHint(job);
     actions.push(`<button class="icon-btn" data-cancel="${job.id}" title="${esc(hint)}" aria-label="${esc(hint)}">${icon('i-stop')}</button>`);
@@ -1702,11 +2315,15 @@ function schedulePoll(fast) {
   state.pollTimer = setTimeout(pollJobs, fast ? 450 : 1600);
 }
 async function pollJobs() {
+  // A submission can request a refresh while an older /jobs or /history is pending.
+  const request = state.jobsRequest = (state.jobsRequest || 0) + 1;
   try {
     const data = await api('/jobs');
+    if (request !== state.jobsRequest) return;
     const jobs = data.jobs || [];
     if (jobs.length === 0) {
       const history = await api('/history');
+      if (request !== state.jobsRequest) return;
       state.history = history.history || [];
     }
     const liveIds = new Set(jobs.map((j) => j.id));
@@ -1723,10 +2340,12 @@ async function pollJobs() {
       if (changed && terminal) {
         if (j.status === 'done') {
           const extra = j.result && j.result.parts > 1 ? ` · ${j.result.parts} 个分卷` : '';
-          toast(`${j.kind === 'test' ? '校验通过' : '完成'} · ${j.title.replace(/^(压缩|解压|校验) /, '')}${extra}`, 'ok');
+          const warning = j.passwordSaveFailed ? ' · 密码未保存，可在任务页重试' : '';
+          toast(`${j.kind === 'test' ? '校验通过' : '完成'}${warning} · ${j.title.replace(/^(压缩|解压|校验) /, '')}${extra}`, warning ? 'info' : 'ok');
           native('attention');
         } else {
-          toast(j.error || '任务失败', 'err');
+          // 卡片不是 live region。仅在任务首次进入错误态时通过 #toasts 播报一次。
+          toast(j.error || '任务失败', 'err', null, j.id);
           native('attention');
         }
       }
@@ -1747,12 +2366,37 @@ async function pollJobs() {
     const busy = jobs.some((j) => j.status === 'running' || j.status === 'queued');
     schedulePoll(busy);
   } catch (err) {
-    schedulePoll(false);
+    if (request === state.jobsRequest) schedulePoll(false);
   }
 }
 async function refreshJobsNow() {
   clearTimeout(state.pollTimer);
   await pollJobs();
+}
+
+function jobSubmitted(message, job = null) {
+  // A tiny job may already be terminal on the first poll after launch. It is
+  // ours, not a historical notification, even if the boot poll is still pending.
+  if (job?.id && !state.jobStatus[job.id]) state.jobStatus[job.id] = 'queued';
+  toast(message, 'info', KIND_ICON[job?.kind], job?.id || '');
+  refreshJobsNow();
+}
+
+async function openSubmittedTask(id) {
+  setView('queue');
+  const nav = $('[data-nav="queue"]');
+  nav.focus();
+  if (!id) return;
+  if (!QNODES.has(id)) await refreshJobsNow();
+  if (state.view !== 'queue' || document.activeElement !== nav || $('.sheet-back')) return;
+  const card = QNODES.get(id);
+  if (!card) {
+    toast('该任务已被清除或不可用', 'info');
+    return;
+  }
+  card.tabIndex = -1;
+  card.focus({ preventScroll: true });
+  card.scrollIntoView({ block: 'center' });
 }
 
 /* -------------------------------------------------------------------- views */
@@ -1785,10 +2429,29 @@ async function statPath(path) {
   }
 }
 
-async function addToCompress(paths) {
+let compressAddChain = Promise.resolve();
+
+function addToCompress(paths) {
+  const list = (Array.isArray(paths) ? paths : []).filter(Boolean);
+  if (!list.length) return Promise.resolve();
+  // 多个入口（启动参数 / Finder openFiles / 拖放）可能同时进入：串行化后
+  // 在 stat 返回时再与当前列表去重，避免同一路径被并发 push 两次。
+  compressAddChain = compressAddChain
+    .then(() => addToCompressNow(list))
+    .catch(() => {});
+  return compressAddChain;
+}
+
+async function addToCompressNow(paths) {
   if (!paths.length) return;
-  const existing = new Set(state.c.items.map((i) => i.path));
-  const fresh = paths.filter((p) => !existing.has(p));
+  const seen = new Set(state.c.items.map((i) => normEntry(i.path)));
+  const fresh = [];
+  for (const p of paths) {
+    const key = normEntry(p);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    fresh.push(p);
+  }
   const dup = paths.length - fresh.length;
   // 重复添加不再静默（§5.1）：明确告诉用户哪些没进来、为什么。
   if (dup > 0 && !fresh.length) {
@@ -1796,61 +2459,71 @@ async function addToCompress(paths) {
     return;
   }
   const stats = (await Promise.all(fresh.map(statPath))).filter(Boolean);
-  if (!stats.length) return;
-  state.c.items.push(...stats);
+  // stat 期间别的入口可能已把同一路径加进来；按规范化路径再筛一次。
+  const present = new Set(state.c.items.map((i) => normEntry(i.path)));
+  const added = [];
+  for (const st of stats) {
+    const key = normEntry(st.path);
+    if (present.has(key)) continue;
+    present.add(key);
+    added.push(st);
+  }
+  if (!added.length) return;
+  state.c.items.push(...added);
   bumpDraft();
-  if (dup > 0) toast(`已添加 ${stats.length} 项 · ${dup} 项已在列表中`, 'ok');
+  if (dup > 0) toast(`已添加 ${added.length} 项 · ${dup} 项已在列表中`, 'ok');
   syncAutoDraftFields();
   setView('compress');
   renderCompress();
   refreshTarget();
-  toast(`已添加 ${stats.length} 项`, 'info', 'i-plus');
+  toast(`已添加 ${added.length} 项`, 'info', 'i-plus');
 }
 
 const ARCHIVE_RE = /\.(zip|7z|rar|tar|gz|tgz|bz2|xz|zst)(\.\d{3}|\.part\d+\.rar|\.r\d{2}|\.z\d{2})?$/i;
 
 async function loadArchive(path) {
-  state.x.path = path;
-  state.x.info = null;
-  state.x.error = '';
-  state.x.loading = true;
-  state.x.expanded = false;
-  state.x.dest = dirName(path);
-  state.x.pw = '';
-  state.x.remember = false;
-  // 新归档从默认意图开始：零例外 = 整包（情形 A）。
-  const sx = state.x;
-  sx.clearedAll = false;
-  sx.roots = new Set();
-  sx.exceptions = new Set();
-  sx.intentRev += 1;
-  sx.opSeq = 0;
-  sx.loaded = new Map();
-  sx.childIndex = new Map();
-  sx.rootList = [];
-  sx.complete = false;
-  sx.dirCount = 0;
-  sx.maxDepth = 0;
-  sx.busy = false;
-  sx.busyMsg = '';
-  sx.selSupported = false;
+  const x = state.x;
+  x.path = path;
+  x.info = null;
+  x.error = '';
+  x.loading = true;
+  x.expanded = false;
+  x.dest = dirName(path);
+  x.passwordVerified = false;
+  x.pw = '';
+  x.remember = false;
+  resetArchiveDirectory();
+  const archiveSeq = x.archiveSeq;
   $('#x-pw').value = '';
   $('#x-pw').type = 'password';
   setView('extract');
   renderExtract();
   try {
     const r = await api('/inspect', { path });
-    state.x.info = r.info;
+    if (x.archiveSeq !== archiveSeq || x.path !== path) return;
+    acceptInspect(r.info);
     if (r.info.needsPassword) {
-      state.x.error = r.info.savedPasswordUsed && !(r.info.entries || []).length
-        ? '记住的密码未能解锁，请在设置中清除后重新保存' : '';
+      x.error = r.info.savedPasswordUsed && !(r.info.entries || []).length
+        ? SAVED_PASSWORD_ERROR : '';
       setTimeout(() => $('#x-pw').focus(), 60);
+    } else if (r.info.savedPasswordUsed && r.info.encrypted
+               && (r.info.entries || []).some((e) => e.encrypted && !e.isDir)) {
+      // 仅数据加密归档的目录无需密码即可列出；自动套用已保存密码时要实际
+      // 解密一个条目确认，不能只凭 /inspect 成功就当作已解锁。
+      try {
+        await api('/verify-password', { path, password: '' });
+      } catch (_) {
+        if (x.archiveSeq !== archiveSeq || x.path !== path) return;
+        x.error = SAVED_PASSWORD_ERROR;
+      }
     }
   } catch (err) {
-    state.x.error = err.message;
-    state.x.info = null;
+    if (x.archiveSeq !== archiveSeq || x.path !== path) return;
+    x.error = err.message;
+    x.info = null;
   }
-  state.x.loading = false;
+  if (x.archiveSeq !== archiveSeq || x.path !== path) return;
+  x.loading = false;
   renderExtract();
 }
 
@@ -1858,21 +2531,29 @@ async function loadArchive(path) {
 let dragDepth = 0;
 let dragCache = null;
 let peekAt = 0;
+let dragSession = 0;
+function resetDragSession() {
+  dragSession += 1;
+  dragCache = null;
+  peekAt = 0;
+}
 
 // While a drag hovers, ask the native side what the system drag pasteboard
 // holds. WebKit owns the drag session, so this is the only way to learn the
 // real file paths — the DOM event itself is stripped of them.
 async function peekDrag(force) {
   if (!NATIVE) return null;
+  const session = dragSession;
   const now = Date.now();
   if (!force && now - peekAt < 250) return dragCache;   // dragover fires ~60x/s
   peekAt = now;
   try {
     const r = await native('dragPaths', {});
+    if (session !== dragSession) return null;
     const paths = r && Array.isArray(r.paths) ? r.paths : [];
     if (paths.length) dragCache = paths;
   } catch (_) { /* keep whatever we had */ }
-  return dragCache;
+  return session === dragSession ? dragCache : null;
 }
 
 function dragPaths(dt) {
@@ -1889,25 +2570,66 @@ function dragPaths(dt) {
   });
   return out;
 }
+// Use the same list for preview, consent and submission. If the first volume
+// is explicitly selected, don't schedule its other parts as separate jobs.
+function archiveSelection(paths) {
+  const unique = new Set(paths.filter((p) => ARCHIVE_RE.test(p)));
+  return [...unique].filter((p) => {
+    const first = p.replace(/(\.part)(\d+)(\.rar)$/i, (_, prefix, n, suffix) =>
+      prefix + '1'.padStart(n.length, '0') + suffix).replace(/\.\d{3}$/, '.001');
+    const unpadded = first.replace(/(\.part)0+1(\.rar)$/i, '$11$2');
+    return !((first !== p && unique.has(first)) || (unpadded !== p && unique.has(unpadded)));
+  });
+}
+
 function wireDragDrop() {
   const overlay = $('#drag-overlay');
-  const show = (n) => {
+  const show = (n, paths) => {
     overlay.classList.add('on');
-    $('#drag-count').textContent = n ? `${n} 个文件将加入当前任务` : '文件将加入当前任务';
+    const title = overlay.querySelector('b');
+    const count = $('#drag-count');
+    if (state.view !== 'extract') {
+      title.textContent = '松手加入压缩列表';
+      count.textContent = n ? `${n} 项将加入压缩列表` : '文件和文件夹将加入压缩列表';
+      return;
+    }
+    const known = Array.isArray(paths) && paths.length ? paths : null;
+    if (!known) {
+      // Only the count is available: do not claim to have identified a ZIP.
+      title.textContent = '松手打开所选项目';
+      count.textContent = '多个压缩包将先确认再解压；否则打开识别出的压缩包或第一项';
+      return;
+    }
+    const archives = archiveSelection(known);
+    if (archives.length > 1) {
+      title.textContent = '松手确认批量解压';
+      count.textContent = `识别出 ${archives.length} 个压缩包，确认后才会开始`;
+    } else if (archives.length) {
+      title.textContent = '松手打开压缩包';
+      count.textContent = `仅打开一项，将打开 ${baseName(archives[0])}`;
+    } else {
+      title.textContent = '松手打开文件';
+      count.textContent = `仅打开一项；未识别出压缩包，将尝试打开 ${baseName(known[0])}`;
+    }
   };
-  const hide = () => { dragDepth = 0; dragCache = null; overlay.classList.remove('on'); };
+  const hide = () => { dragDepth = 0; resetDragSession(); overlay.classList.remove('on'); };
 
   // Peek through the bridge and keep the overlay count honest — WebKit strips
   // the file list from the DOM event, so its own count is usually zero.
   const peek = async (force) => {
+    const session = dragSession;
     const paths = await peekDrag(force);
-    if (paths && paths.length && dragDepth) show(paths.length);
+    if (session === dragSession && paths && paths.length && dragDepth) show(paths.length, paths);
     return paths;
   };
 
   // Drop is handled natively: WebKit never hands local file paths to an
   // http:// page, so AppKit collects them and calls these hooks instead.
-  window.__arcaDragEnter = (n) => { dragDepth = 1; show(Number(n) || 0); };
+  window.__arcaDragEnter = (n, paths) => {
+    resetDragSession();
+    dragDepth = 1;
+    show(Number(n) || 0, Array.isArray(paths) ? paths : null);
+  };
   window.__arcaDragLeave = () => hide();
   window.__arcaDrop = (paths) => {
     hide();
@@ -1918,8 +2640,9 @@ function wireDragDrop() {
   window.addEventListener('dragenter', (e) => {
     if (!e.dataTransfer || !Array.from(e.dataTransfer.types).includes('Files')) return;
     e.preventDefault();
+    if (!dragDepth) resetDragSession();
     dragDepth += 1;
-    show(e.dataTransfer.items ? e.dataTransfer.items.length : 0);
+    show(e.dataTransfer.items ? e.dataTransfer.items.length : 0, null);
     peek(true);
   });
   window.addEventListener('dragover', (e) => {
@@ -1934,8 +2657,10 @@ function wireDragDrop() {
   });
   window.addEventListener('drop', async (e) => {
     e.preventDefault();
+    const session = dragSession;
     const own = dragPaths(e.dataTransfer);
     const paths = own.length ? own : (dragCache || await peekDrag(true) || []);
+    if (session !== dragSession) return;
     hide();
     if (!paths.length) {
       toast('拖入的文件无法读取，请改用「选择文件」按钮', 'err');
@@ -1952,11 +2677,14 @@ async function ingest(paths) {
   const key = paths.join('\u0000');
   const now = Date.now();
   if (key === lastIngest.key && now - lastIngest.at < 800) return;
-  lastIngest = { key, at: now };
   if (state.view === 'extract') {
-    const arch = paths.find((p) => ARCHIVE_RE.test(p)) || paths[0];
-    return loadArchive(arch);
+    const archives = archiveSelection(paths);
+    // Only accepted drops own the native/DOM deduplication window.
+    if (archives.length <= 1 || !pendingBatch) lastIngest = { key, at: now };
+    if (archives.length > 1) return startBatch(archives, paths.length);
+    return loadArchive(archives[0] || paths[0]);
   }
+  lastIngest = { key, at: now };
   if (state.view === 'queue') setView('compress');
   return addToCompress(paths);
 }
@@ -2000,9 +2728,7 @@ async function startCompress() {
     settleSubmittedDraft(snapshot);
     c.busy = false;
     renderCompress();
-    toast(`开始压缩 · ${baseName(r.target)}`, 'ok', 'i-compress');
-    setView('queue');
-    refreshJobsNow();
+    jobSubmitted(`开始压缩 · ${baseName(r.target)}`, r.job);
   } catch (err) {
     toast(err.message, 'err');
     c.busy = false;
@@ -2011,9 +2737,83 @@ async function startCompress() {
   }
 }
 
-async function startExtract(onExists) {
+const SAVED_PASSWORD_ERROR = '已保存的密码未能解锁此归档，请重新输入';
+/** 密码错误/缺失：复位旧密码上下文、显示横幅并把焦点放回密码框。 */
+function showPasswordError(message) {
+  const x = state.x;
+  resetPasswordContextView(x);
+  if (!message || message === '密码不正确，或该文件已损坏') {
+    x.error = x.info?.savedPasswordUsed ? SAVED_PASSWORD_ERROR
+      : x.passwordVerified ? '新密码未通过验证，请重新输入' : '密码不正确，请重新输入';
+  } else x.error = message;
+  // Give VoiceOver time to process secure field selection before speaking.
+  const error = x.passwordAlert = x.error;
+  const { archiveSeq, passwordRevision } = x;
+  clearTimeout(x.passwordAlertTimer);
+  setStatusText('#x-error-live', '');
+  renderExtract();
+  const box = $('#x-pw');
+  if (box) { box.focus(); box.select(); }
+  x.passwordAlertTimer = setTimeout(() => {
+    if (state.x === x && state.view === 'extract' && x.archiveSeq === archiveSeq
+        && x.passwordRevision === passwordRevision && x.passwordAlert === error
+        && x.error === error && !$('.sheet-back')) setStatusText('#x-error-live', error);
+  }, 400);
+}
+
+/** 加密归档在入队前先确认密码：避免先弹“开始解压”成功提示、再变成失败任务。 */
+async function confirmPasswordForAction() {
+  const x = state.x;
+  const revision = x.passwordRevision;
+  const seq = x.archiveSeq;
+  const current = () => x.archiveSeq === seq && x.passwordRevision === revision;
+  if (!x.info || !(x.info.needsPassword || x.info.encrypted)) return true;
+  if (!x.pw && !x.info.savedPasswordUsed) {
+    showPasswordError('请输入密码');
+    return false;
+  }
+  try {
+    await api('/verify-password', { path: x.path, password: x.pw });
+    if (!current()) return false;
+    if (x.error) {
+      x.error = '';
+      renderExtract();
+    }
+    return true;
+  } catch (err) {
+    if (!current()) return false;
+    showPasswordError(err.message || '密码不正确，或该文件已损坏');
+    return false;
+  }
+}
+
+// Shared guard for clicks, menu commands and keyboard shortcuts, through enqueue.
+async function runArchiveAction(action) {
+  const x = state.x;
+  if (x.loading || x.actionPending || $('#x-verify').disabled) return;
+  x.actionPending = true;
+  const actions = $('#x-panel .actionbar');
+  actions.setAttribute('aria-busy', 'true');
+  try { await action(); } finally {
+    x.actionPending = false;
+    actions.removeAttribute('aria-busy');
+  }
+}
+function startExtract(onExists) {
+  return runArchiveAction(() => submitExtract(onExists));
+}
+async function submitExtract(onExists) {
   const x = state.x;
   if (!x.path || !x.info) return;
+  // 冲突选择仅对发起它的归档、选择和输出配置有效。原生打开、拖放或
+  // 目标选择器返回都可能在等待响应或确认期间切换上下文。
+  const { archiveSeq, path, intentRev, passwordRevision, remember, dest, autoFolder, overwrite } = x;
+  const current = () => state.x === x && x.archiveSeq === archiveSeq && x.path === path
+    && x.intentRev === intentRev && x.passwordRevision === passwordRevision && x.remember === remember
+    && x.dest === dest && x.autoFolder === autoFolder && x.overwrite === overwrite;
+  // Click handlers pass the MouseEvent here; only the two explicit choices
+  // from the decision dialog are meaningful to the server.
+  const choice = onExists === 'rename' || onExists === 'merge' ? onExists : '';
   if (x.selSupported && x.busy) return;
   // selectionPayload() 不再触发网络或物化：预检已保证数据完整。
   // 缺少完整层级属内部不变式违例，不是提交后再次拒绝。
@@ -2030,6 +2830,8 @@ async function startExtract(onExists) {
     toast(`一次最多选择 1000 个条目（当前 ${entries.length} 个）；可改选整个目录以整棵子树下发`, 'err');
     return;
   }
+  // 加密归档先验证密码再入队，避免“已开始”成功提示随后变成失败任务。
+  if (!(await confirmPasswordForAction()) || !current()) return;
   try {
     const r = await api('/extract', {
       path: x.path,
@@ -2040,25 +2842,26 @@ async function startExtract(onExists) {
       autoFolder: x.autoFolder,
       overwrite: x.overwrite,
       ...(entries ? { entries } : {}),
-      ...(onExists ? { onExists } : {}),
+      ...(choice ? { onExists: choice } : {}),
     });
-    toast(entries
+    jobSubmitted(entries
       ? `开始解压选中 ${entries.length} 项到 ${baseName(r.dest)}`
-      : `开始解压到 ${baseName(r.dest)}`, 'ok', 'i-extract');
-    setView('queue');
-    refreshJobsNow();
+      : `开始解压到 ${baseName(r.dest)}`, r.job);
   } catch (err) {
-    if (err.data && err.data.code === 'exists') {
-      askExists(err.data);
+    if (!current()) return;
+    const data = (err && err.data) || {};
+    if (data.code === 'exists') {
+      askExists(data, current);
       return;
     }
+    if (askRecovery(data, current)) return;
     toast(err.message, 'err');
   }
 }
 
 /** "That folder is already there": merge, make a copy, or stop.  The old flow
  * silently produced 包 2, 包 3 … and people never knew which copy was current. */
-function askExists(data) {
+function askExists(data, current) {
   const destName = baseName(data.dest || '');
   askChoice({
     title: `「${destName}」已存在`,
@@ -2069,16 +2872,73 @@ function askExists(data) {
       { label: '新建副本', kind: 'ghost', value: 'rename' },
       { label: '合并', kind: 'primary', value: 'merge' },
     ],
-  }).then((choice) => { if (choice) startExtract(choice); });
+  }).then((choice) => {
+    if (!current()) return;
+    if (choice) startExtract(choice);
+    else restoreExtractFocus();
+  });
 }
 
-async function testArchive() {
+// WKWebView 鼠标点按钮后可能只有 BODY 处于焦点。弹窗关闭后只补缺失的焦点，
+// 不覆盖键盘发起者、其他弹窗或已切换的页面。
+function restoreExtractFocus() {
+  if (state.view !== 'extract' || document.activeElement !== document.body || $('.sheet-back')) return;
+  const start = $('#x-start');
+  if (start && !start.disabled) start.focus({ preventScroll: true });
+}
+
+/** Submit-time destination problem: explain the specific cause, name the
+ * target path, and offer only actions that can actually succeed.  A merge is
+ * never offered for a file/dir type conflict. */
+function askRecovery(data, current) {
+  const code = data && data.code;
+  if (!code || code === 'exists') return false;
+  const known = ['dest_type', 'dest_changed', 'permission', 'read_only',
+    'no_space', 'dest_uncreatable', 'path_missing', 'not_dir', 'is_dir',
+    'type_conflict'];
+  if (known.indexOf(code) < 0) return false;
+  const title = code === 'dest_type' || code === 'type_conflict' ? '目标位置已有同名文件'
+    : code === 'dest_changed' ? '目标位置已发生变化'
+      : code === 'permission' || code === 'read_only' ? '目标位置不可写'
+        : code === 'no_space' ? '磁盘空间不足'
+          : '无法创建解压目录';
+  const target = data.target || data.dest || '';
+  const parts = [data.error || '无法解压到这个位置。'];
+  if (data.recovery) parts.push(data.recovery);
+  if (target) parts.push(`目标位置：${shortPath(target)}`);
+  const actions = [
+    { label: '取消', kind: 'quiet', value: null },
+    { label: '更换位置', kind: 'ghost', value: 'change' },
+  ];
+  if (code === 'dest_type' && data.suggestion) {
+    actions.push({ label: '另建名称', kind: 'primary', value: 'rename' });
+  }
+  askChoice({ title, body: parts.join(' '), actions }).then(async (picked) => {
+    if (!current()) return;
+    if (!picked) { restoreExtractFocus(); return; }
+    if (picked === 'rename') { startExtract('rename'); return; }
+    if (picked !== 'change') return;
+    const paths = await pick('dest', {
+      title: '选择解压位置',
+      dir: state.x.dest || dirName(state.x.path),
+    });
+    if (!paths.length || !current()) return;
+    state.x.dest = paths[0];
+    renderExtract();
+    const dest = $('#x-dest');
+    if (dest) dest.focus();
+  });
+  return true;
+}
+
+function testArchive() { return runArchiveAction(submitTest); }
+async function submitTest() {
   const x = state.x;
   if (!x.path) return;
+  if (!(await confirmPasswordForAction())) return;
   try {
-    await api('/test', { path: x.path, password: x.pw, remember: x.remember, info: x.info });
-    setView('queue');
-    refreshJobsNow();
+    const r = await api('/test', { path: x.path, password: x.pw, remember: x.remember, info: x.info });
+    jobSubmitted('开始校验整个归档', r.job);
   } catch (err) {
     toast(err.message, 'err');
   }
@@ -2090,9 +2950,8 @@ async function testArchive() {
 async function runPar2(path, action) {
   if (!path) return;
   try {
-    await api(`/par2/${action}`, { path });
-    setView('queue');
-    refreshJobsNow();
+    const r = await api(`/par2/${action}`, { path });
+    jobSubmitted(action === 'repair' ? '开始 PAR2 修复' : '开始 PAR2 校验', r.job);
   } catch (err) {
     toast(err.message, 'err');
   }
@@ -2320,7 +3179,7 @@ function menuExtractRow(entry) {
     { label: '拷贝压缩包路径', icon: 'i-file', action: () => copyPaths([x.path]) },
     { sep: true },
     { label: '解压到…', icon: 'i-extract', disabled: !!x.error, action: extractTo },
-    { label: '仅校验', icon: 'i-check-circle', action: testArchive },
+    { label: '校验整个归档', icon: 'i-check-circle', action: testArchive },
   ], x.path, x.info && x.info.par2Files);
 }
 
@@ -2338,7 +3197,7 @@ function menuExtractBlank() {
   return withPar2([
     { label: '开始解压', icon: 'i-extract', kbd: '⌘↵', disabled: !ready, action: startExtract },
     { label: '解压到…', icon: 'i-folder', disabled: !ready, action: extractTo },
-    { label: '仅校验', icon: 'i-check-circle', disabled: !x.info, action: testArchive },
+    { label: '校验整个归档', icon: 'i-check-circle', disabled: !x.info, action: testArchive },
     { sep: true },
     { label: '在 Finder 中显示压缩包', icon: 'i-folder', action: () => native('reveal', { path: x.path }) },
     { label: '拷贝压缩包路径', icon: 'i-copy', action: () => copyPaths([x.path]) },
@@ -2354,7 +3213,7 @@ function menuJob(job) {
   const target = (job.outputs && job.outputs[0]) || job.destPath || '';
   const items = [];
 
-  if (live) {
+  if (live && !job.savingPassword) {
     items.push({ label: '取消任务', icon: 'i-stop', danger: true, action: () => cancelJob(job.id) });
   }
   if (done && target) {
@@ -2379,9 +3238,8 @@ function menuJob(job) {
   if ((job.kind === 'test' || job.kind === 'par2') && job.srcPath) {
     redo.push({ label: '再次校验', icon: 'i-refresh', action: async () => {
       try {
-        await api(job.kind === 'par2' ? '/par2/verify' : '/test', { path: job.srcPath });
-        setView('queue');
-        refreshJobsNow();
+        const r = await api(job.kind === 'par2' ? '/par2/verify' : '/test', { path: job.srcPath });
+        jobSubmitted('开始再次校验', r.job);
       } catch (err) { toast(err.message, 'err'); }
     } });
   }
@@ -2515,7 +3373,7 @@ async function handleInbox(item) {
     await startCompress();
     return;
   }
-  const arch = paths.filter((p) => ARCHIVE_RE.test(p));
+  const arch = archiveSelection(paths);
   if (!arch.length) { toast('选中的项目里没有压缩包', 'err'); return; }
   if (arch.length === 1) {
     if (state.x.path === arch[0] && state.x.info) { setView('extract'); return; }
@@ -2523,22 +3381,47 @@ async function handleInbox(item) {
     toast('来自 Finder · ' + baseName(arch[0]), 'ok', 'i-extract');
     return;
   }
-  // 多个压缩包没有可预览的目标，直接各自解到旁边，结果都在任务页。
+  return startBatch(arch, paths.length);
+}
+
+let pendingBatch = null;
+async function startBatch(archives, inputCount) {
+  // A second native gesture or Finder delivery must not stack another
+  // confirmation over the active one or reuse the previous user's decision.
+  if (pendingBatch) {
+    toast('请先完成当前批量操作，再重新选择压缩包', 'info');
+    return;
+  }
+  pendingBatch = archives;
+  try {
+    const options = await askBatch(archives, inputCount - archives.length);
+    if (options) await submitBatch(archives, options);
+  } finally {
+    pendingBatch = null;
+  }
+}
+
+async function submitBatch(arch, { dest, autoFolder, overwrite }) {
+  // A failed extraction cannot undo replacements in a shared directory.
+  if (!autoFolder && overwrite !== 'skip') overwrite = 'rename';
   let started = 0;
+  const failed = [];
   for (const p of arch) {
     try {
-      await api('/extract', { path: p, destDir: dirName(p), autoFolder: true,
-                              overwrite: state.settings.overwrite || 'rename' });
+      await api('/extract', { path: p, destDir: dest || dirName(p), autoFolder, overwrite,
+                              ...(autoFolder ? { onExists: 'rename' } : {}) });
       started += 1;
     } catch (err) {
-      toast(`${baseName(p)}：${err.message}`, 'err');
+      failed.push(`${baseName(p)}：${err.message}`);
     }
   }
-  if (started) {
-    setView('queue');
-    refreshJobsNow();
-    toast(`开始解压 ${started} 个压缩包`, 'ok', 'i-extract');
+  if (failed.length) {
+    await askChoice({ title: `已提交 ${started} 项，${failed.length} 项未提交`,
+      body: failed.slice(0, 3).map((line) => midEllipsis(line, 80)).join('；')
+        + (failed.length > 3 ? `；另有 ${failed.length - 3} 项未提交` : ''),
+      actions: [{ label: '好', kind: 'primary', value: true }] });
   }
+  if (started) jobSubmitted(`已提交 ${started} 个解压任务`);
 }
 
 window.arcaInbox = pollInbox;
@@ -2641,6 +3524,7 @@ function askChoice({ title, body, actions }) {
     const close = (value) => {
       if (done) return;
       done = true;
+      document.removeEventListener('keydown', onKey);
       restore();
       back.remove();
       reportDragRegion();
@@ -2651,21 +3535,138 @@ function askChoice({ title, body, actions }) {
       const btn = e.target.closest('[data-choice]');
       if (btn) close(actions[Number(btn.dataset.choice)].value);
     });
-    document.addEventListener('keydown', function onKey(e) {
-      if (e.key === 'Escape') { document.removeEventListener('keydown', onKey); close(null); }
-    });
+    function onKey(e) {
+      if (e.key === 'Escape' && topSheet(back)) close(null);
+    }
+    document.addEventListener('keydown', onKey);
+  });
+}
+
+function askBatch(archives, ignored) {
+  return new Promise((resolve) => {
+    const back = document.createElement('div');
+    back.className = 'sheet-back';
+    back.innerHTML = `
+      <div class="sheet batch-sheet" role="dialog" aria-modal="true" aria-labelledby="batch-title">
+        <div class="sheet-head"><h2 id="batch-title">解压 ${archives.length} 个压缩包</h2></div>
+        <div class="sheet-body">
+          <ul tabindex="0" aria-label="待解压的压缩包">${archives.map((p) =>
+            `<li>${esc(baseName(p))}<small>${esc(dirName(p))}</small></li>`).join('')}</ul>
+          ${ignored ? `<small>其余 ${ignored} 项不单独提交（未识别、重复或分卷）。</small>` : ''}
+          <div class="sheet-row">
+            <label for="batch-pick"><span id="batch-pick-name">解压到</span><small id="batch-dest" aria-live="polite">各压缩包所在位置</small></label>
+            <button class="btn hidden" id="batch-reset">还原</button>
+            <button class="btn" id="batch-pick" aria-labelledby="batch-pick-name" aria-describedby="batch-dest">选择位置…</button>
+          </div>
+          <div class="sheet-row">
+            <label for="batch-over">同名文件<small id="batch-hint" aria-live="polite"></small></label>
+            <select class="select" id="batch-over" aria-describedby="batch-hint">
+              <option value="rename">自动重命名</option><option value="skip">跳过</option><option value="overwrite">覆盖</option>
+            </select>
+          </div>
+          <div class="sheet-row">
+            <label for="batch-folder"><span id="batch-folder-name">为每个压缩包创建独立文件夹</span><small id="batch-folder-hint" aria-live="polite"></small></label>
+            <button class="toggle" role="switch" id="batch-folder" aria-labelledby="batch-folder-name" aria-checked="true" aria-describedby="batch-folder-hint"></button>
+          </div>
+        </div>
+        <div class="sheet-foot"><button class="btn" id="batch-cancel">取消</button>
+          <button class="btn primary" id="batch-start">开始解压 ${archives.length} 项</button></div>
+      </div>`;
+    document.body.appendChild(back);
+    reportDragRegion();
+    const restore = modalize(back);
+    const start = $('#batch-start', back), over = $('#batch-over', back);
+    const folder = $('#batch-folder', back), choose = $('#batch-pick', back), reset = $('#batch-reset', back);
+    let done = false, dest = '', autoFolder = true;
+    const render = () => {
+      $('#batch-dest', back).textContent = dest || '各压缩包所在位置';
+      reset.classList.toggle('hidden', !dest);
+      over.querySelector('option[value="overwrite"]').disabled = !autoFolder;
+      if (!autoFolder && over.value === 'overwrite') over.value = 'rename';
+      $('#batch-hint', back).textContent = overHintText(over.value);
+      folder.setAttribute('aria-checked', String(autoFolder));
+      $('#batch-folder-hint', back).textContent = autoFolder ? '目标文件夹重名时自动改名' : '文件可能混合。为保护已有文件，已禁用覆盖';
+    };
+    const close = (value) => {
+      if (done || !topSheet(back)) return;
+      done = true;
+      document.removeEventListener('keydown', onKey);
+      restore();
+      back.remove();
+      // Finder drops and launch arguments may have no focusable opener.
+      if (document.activeElement === document.body && state.view === 'extract' && !$('.sheet-back')) {
+        const entry = [$('#x-change'), $('#drop-x')].find(el => el?.getClientRects().length && !el.disabled);
+        entry?.focus({ preventScroll: true });
+      }
+      reportDragRegion();
+      resolve(value);
+    };
+    function onKey(e) {
+      if (e.key === 'Escape' && !e.isComposing) close(null);
+    }
+    document.addEventListener('keydown', onKey);
+    back.onclick = (e) => { if (e.target === back) close(null); };
+    $('#batch-cancel', back).onclick = () => close(null);
+    choose.onclick = async () => {
+      choose.disabled = start.disabled = reset.disabled = true;
+      try {
+        const paths = await pick('dest', { title: '选择批量解压位置', dir: dest || dirName(archives[0]) });
+        if (!done && paths?.length) { dest = paths[0]; render(); }
+      } finally {
+        choose.disabled = start.disabled = reset.disabled = false;
+        if (!done && topSheet(back)) choose.focus();
+      }
+    };
+    reset.onclick = () => { dest = ''; render(); choose.focus(); };
+    folder.onclick = () => { autoFolder = !autoFolder; render(); };
+    over.onchange = render;
+    start.onclick = () => close({ dest, autoFolder, overwrite: over.value });
+    start.onkeydown = event => {
+      if (event.key !== 'Enter' || event.isComposing || event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) return;
+      event.preventDefault();
+      start.click();
+      const entry = document.activeElement;
+      if (!entry?.matches('#x-change, #drop-x')) return;
+      // A second Return can otherwise activate the newly focused file picker.
+      const release = () => {
+        entry.removeEventListener('keydown', guard, true);
+        entry.removeEventListener('blur', release);
+      };
+      const guard = e => {
+        if (e.key !== 'Enter' || e.isComposing || e.metaKey || e.altKey || e.ctrlKey || e.shiftKey) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      };
+      entry.addEventListener('keydown', guard, true);
+      entry.addEventListener('blur', release, { once: true });
+      setTimeout(release, 350);
+    };
+    render();
   });
 }
 
 /* ------------------------------------------------------------------ settings */
+let openingSettings = false;
 async function openSettings(focus) {
+  // The native menu and the WebView can report the same shortcut before the
+  // first settings read completes. Keep the guard across both async reads.
+  if (openingSettings || document.querySelector('.sheet-back')) return;
+  openingSettings = true;
+  try {
+    await loadIntegration();
+    const saved = (await api('/settings')).savedPasswords || { count: 0 };
+    if (!document.querySelector('.sheet-back')) showSettingsSheet(focus, saved);
+  } catch (err) {
+    toast(err.message, 'err');
+  } finally {
+    openingSettings = false;
+  }
+}
+
+function showSettingsSheet(focus, saved) {
   // `#btn-settings` is wired straight to this function, so a click event lands
   // in the first argument; only a selector string may be used below.
   if (typeof focus !== 'string') focus = '';
-  // The Finder / association state lives outside the process, so it is read
-  // fresh every time the sheet opens instead of being cached from /meta.
-  await loadIntegration();
-  const saved = (await api('/settings')).savedPasswords || { count: 0, files: [] };
   const s = state.settings;
   const meta = state.meta || {};
   const integ = state.integration || { types: [], services: [], ours: 0, total: 0 };
@@ -2770,21 +3771,21 @@ async function openSettings(focus) {
       <div class="sheet-section">
         <h3>更新与密码</h3>
         <div class="sheet-row">
-          <label>应用更新<small id="set-app-version">${s.appUpdateRepo ? 'Arca ' + (meta.version || '') : '未配置仓库，功能关闭'}</small></label>
+          <label for="set-app-autocheck">应用更新 · 启动时自动检查<small id="set-app-version"></small></label>
           <div class="row-actions">
             <button class="btn ghost" id="set-app-check" ${s.appUpdateRepo ? '' : 'disabled'}>检查更新…</button>
-            <button class="toggle" id="set-app-autocheck" role="switch" aria-label="启动时自动检查应用更新" aria-checked="${s.checkAppUpdates === false ? 'false' : 'true'}" title="启动时自动检查应用更新"></button>
+            <button class="toggle" id="set-app-autocheck" role="switch" aria-label="启动时自动检查应用更新" aria-describedby="set-app-version" aria-checked="false" disabled></button>
           </div>
         </div>
         <div class="sheet-row">
-          <label>内置引擎<small>${esc(versionLine)}${meta.engine?.engineSource === 'user' ? ' · 已使用应用外安装版本' : ''}</small></label>
+          <label for="set-updcheck">内置引擎 · 启动时自动检查<small>${esc(versionLine)}${meta.engine?.engineSource === 'user' ? ' · 已使用应用外安装版本' : ''}</small></label>
           <div class="row-actions">
             <button class="btn ghost" id="set-updnow">检查更新…</button>
             <button class="toggle" id="set-updcheck" role="switch" aria-checked="${s.checkEngineUpdates === false ? 'false' : 'true'}" title="启动时自动检查 7-Zip 更新"></button>
           </div>
         </div>
         <div class="sheet-row">
-          <label id="set-saved-count">加密包密码<small>已记住 ${saved.count} 个，仅存本机钥匙串</small></label>
+          <label for="set-password-auth" id="set-saved-count">加密包密码 · 读取前验证身份<small id="set-saved-summary">已记住 ${saved.count} 个，仅存本机钥匙串</small></label>
           <div class="row-actions">
             <button class="toggle" id="set-password-auth" role="switch" aria-label="读取记住的密码前要求触控 ID 或登录密码" aria-checked="${s.passwordAuth === 'touchid' ? 'true' : 'false'}" title="读取记住的密码前要求触控 ID 或登录密码"></button>
             <button class="btn quiet" id="set-clear-passwords" ${saved.count ? '' : 'disabled'}>全部清除</button>
@@ -2793,7 +3794,7 @@ async function openSettings(focus) {
         <details class="sheet-fold">
           <summary>${icon('i-chevron')}<span>更新来源与隐私</span><span class="fold-hint">匿名统计 · GitHub · 组件</span></summary>
           <div class="sheet-row">
-            <label>匿名使用统计<small>安装与每日首次启动各发一条记录：随机标识、版本与系统信息；不涉及文件内容与密码</small></label>
+            <label for="set-stats">匿名使用统计<small>安装与每日首次启动各发一条记录：随机标识、版本与系统信息；不涉及文件内容与密码</small></label>
             <button class="toggle" id="set-stats" role="switch" aria-label="匿名使用统计" aria-checked="${s.anonymousStats === false ? 'false' : 'true'}"></button>
           </div>
           <details class="sheet-fold sn-fold">
@@ -2875,16 +3876,39 @@ async function openSettings(focus) {
   });
   $('#set-clear-passwords', back).onclick = async (e) => {
     const btn = e.currentTarget;
+    if (btn.disabled || !topSheet(back)) return;
+    // macOS may not focus a button clicked with the mouse. Give modalize a
+    // live opener to restore on Cancel, Escape or an outside click.
+    btn.focus({ preventScroll: true });
+    const confirmed = await askChoice({
+      title: '清除全部已记住的密码？',
+      body: '将从本机钥匙串删除 Arca 记住的全部加密包密码。此操作无法撤销，不会删除压缩包。',
+      actions: [
+        { label: '取消', kind: 'ghost', value: null },
+        { label: '全部清除', kind: 'danger', value: 'clear' },
+      ],
+    });
+    if (confirmed !== 'clear' || !topSheet(back)) return;
+    $('#set-password-auth', back).focus({ preventScroll: true });
     btn.disabled = true;
     try {
-      await api('/settings', { clearSavedPasswords: true });
-      $('#set-saved-count', back).textContent = '已记住 0 个加密包的密码';
+      const { savedPasswords } = await api('/settings', { clearSavedPasswords: true });
+      $('#set-saved-summary', back).textContent = `已记住 ${savedPasswords.count} 个，仅存本机钥匙串`;
+      btn.disabled = savedPasswords.count === 0;
+      state.x.remember = false;
       if (state.x.info) state.x.info.savedPasswordUsed = false;
       renderExtract();
       toast('已清除记住的密码', 'ok');
     } catch (err) {
-      btn.disabled = false;
+      // Some records may already be gone. Do not retain a stale count.
+      const summary = $('#set-saved-summary', back);
+      summary.textContent = '未能确认剩余数量，请重新打开设置查看';
       toast(err.message, 'err');
+      try {
+        const { savedPasswords } = await api('/settings');
+        summary.textContent = `已记住 ${savedPasswords.count} 个，仅存本机钥匙串`;
+        btn.disabled = savedPasswords.count === 0;
+      } catch (_) { btn.disabled = false; }
     }
   };
   $('#set-format', back).value = s.format || '7z';
@@ -2978,10 +4002,32 @@ async function openSettings(focus) {
     patchSettings({ checkEngineUpdates: next });
   };
   const appAuto = $('#set-app-autocheck', back);
-  if (appAuto) appAuto.onclick = (e) => {
-    const next = e.currentTarget.getAttribute('aria-checked') !== 'true';
-    e.currentTarget.setAttribute('aria-checked', String(next));
-    patchSettings({ checkAppUpdates: next });
+  const appCheck = $('#set-app-check', back);
+  const appSave = $('#set-app-save', back);
+  let updateGeneration = 0;
+  function syncAppAuto(enabled) {
+    // Lack of a source suspends automatic checks. Never overwrite the user's
+    // preferred setting just because the repository is temporarily blank.
+    appAuto.disabled = !enabled;
+    appAuto.setAttribute('aria-checked', String(enabled && state.settings.checkAppUpdates !== false));
+  }
+  function syncAppSource() {
+    ++updateGeneration;
+    const enabled = !!state.settings.appUpdateRepo;
+    syncAppAuto(enabled);
+    appCheck.disabled = !enabled;
+    appCheck.dataset.recovery = appCheck.dataset.confirm = appCheck.title = '';
+    appCheck.textContent = '检查应用更新…';
+    $('#set-app-version', back).textContent = enabled
+      ? `Arca ${meta.version || ''}` : '未配置，请在「更新来源与隐私」中设置';
+    return enabled;
+  }
+  appAuto.onclick = async () => {
+    if (appAuto.disabled) return;
+    appAuto.disabled = appSave.disabled = true;
+    await patchSettings({ checkAppUpdates: appAuto.getAttribute('aria-checked') !== 'true' });
+    appSave.disabled = false;
+    syncAppAuto(!!state.settings.appUpdateRepo);
   };
   $('#set-updnow', back).onclick = async (e) => {
     const btn = e.currentTarget;
@@ -3022,7 +4068,10 @@ async function openSettings(focus) {
     }
   };
   async function loadAppUpdate(refresh = false) {
+    const generation = updateGeneration;
     const info = (await api('/appupdate' + (refresh ? '?refresh=1' : ''))).update;
+    if (generation !== updateGeneration || !back.isConnected) return null;
+    syncAppAuto(!!info.enabled);
     const here = info.current || (state.meta && state.meta.version) || '?';
     $('#set-app-version', back).textContent = info.recovery || (info.enabled
       ? `Arca ${here}${info.available ? ' · ' + (info.skipped ? '已跳过 ' : '新版本 ') + info.latest : ''}` : `Arca ${here} · 应用更新已关闭`);
@@ -3040,16 +4089,20 @@ async function openSettings(focus) {
     }
     return info;
   }
-  // The repo row is visible now (no fold), so the version line loads on open.
-  if (s.appUpdateRepo) loadAppUpdate().catch((err) => toast(err.message, 'err'));
-  $('#set-app-save', back).onclick = async () => {
+  if (syncAppSource()) loadAppUpdate().catch((err) => toast(err.message, 'err'));
+  appSave.onclick = async () => {
+    if (appSave.disabled) return;
+    appSave.disabled = appAuto.disabled = appCheck.disabled = true;
+    ++updateGeneration;
     try {
       await patchSettings({ appUpdateRepo: $('#set-app-repo', back).value.trim() });
-      await loadAppUpdate();
+      if (syncAppSource()) await loadAppUpdate();
     } catch (err) { toast(err.message, 'err'); }
+    finally { appSave.disabled = false; }
   };
   $('#set-app-check', back).onclick = async () => {
     const btn = $('#set-app-check', back);
+    if (btn.disabled) return;
     if (btn.dataset.recovery) {
       if (btn.dataset.confirm !== '1') {
         btn.dataset.confirm = '1';
@@ -3078,8 +4131,10 @@ async function openSettings(focus) {
     }
     try {
       let info = await loadAppUpdate();
+      if (!info) return;
       const resuming = info.install && info.install.phase !== 'error';
       if (!resuming) info = await loadAppUpdate(true);
+      if (!info) return;
       if (!resuming && !info.ok) throw new Error(info.error || '检查应用更新失败');
       if (!info.available && !info.install) { toast('应用已是最新版本', 'ok'); return; }
       close();
@@ -3643,7 +4698,10 @@ function wireEvents() {
 
   $('#btn-theme').addEventListener('click', () => {
     const dark = document.documentElement.dataset.theme === 'dark';
-    setAppearance(dark ? 'light' : 'dark');
+    const wasSystem = (state.settings.appearance || 'system') === 'system';
+    const next = dark ? 'light' : 'dark';
+    setAppearance(next);
+    if (wasSystem) toast(`已固定为${next === 'dark' ? '深色' : '浅色'}外观，可在设置 → 主题改回跟随系统`, 'info');
   });
 
   // Pill geometry follows layout, not paint: re-measure when the window or the
@@ -3657,6 +4715,8 @@ function wireEvents() {
   $('#c-add').addEventListener('click', async () => addToCompress(await pick('files', { multiple: true, prompt: '添加' })));
   $('#drop-c').addEventListener('click', async () => addToCompress(await pick('files', { multiple: true, prompt: '添加' })));
   $('#drop-c').addEventListener('keydown', async (e) => {
+    // 子按钮（选择文件/选择文件夹）自己处理 Enter/Space；只接管 dropzone 本体。
+    if (e.target !== e.currentTarget) return;
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); await addToCompress(await pick('files', { multiple: true })); }
   });
   $('#c-clear').addEventListener('click', clearCompressList);
@@ -3828,6 +4888,7 @@ function wireEvents() {
     if (paths.length) loadArchive(paths[0]);
   });
   $('#drop-x').addEventListener('keydown', async (e) => {
+    if (e.target !== e.currentTarget) return;
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); const p = await pick('archive', { multiple: false }); if (p.length) loadArchive(p[0]); }
   });
   $('#x-change').addEventListener('click', async () => {
@@ -3839,9 +4900,14 @@ function wireEvents() {
     renderExtract();
   });
   $('#x-pw').addEventListener('input', (e) => {
+    state.x.passwordRevision = (state.x.passwordRevision || 0) + 1;
     state.x.pw = e.target.value;
     if (state.x.info) state.x.info.savedPasswordUsed = false;
-    $('#x-pw-status').textContent = state.x.remember ? '仅在本次解压或校验时保存到系统钥匙串' : '';
+    // 错误提示保留到下一次“验证/开始解压/仅校验”结算：输入时不要把状态行
+    // 刷成辅助提示，否则会和仍然显示的错误横幅自相矛盾。
+    if (!state.x.error) {
+      $('#x-pw-status').textContent = state.x.remember ? '解压或校验成功后，将输入的密码保存到本机钥匙串' : '';
+    }
     // Unlock the start button as soon as a password exists -- without this the
     // locked state asks for a password but keeps the button disabled-looking.
     const locked = !!(state.x.info && state.x.info.needsPassword
@@ -3874,32 +4940,91 @@ function wireEvents() {
     renderExtract();
   });
   $('#x-over').addEventListener('change', (e) => { state.x.overwrite = e.target.value; renderExtract(); });
-  $('#x-sel-all').addEventListener('change', (e) => selectAllEntries(e.target.checked));
-  $('#x-sel-all-btn').addEventListener('click', () => selectAllEntries(true));
-  $('#x-sel-clear').addEventListener('click', () => selectAllEntries(false));
+  $('#x-sel-all').addEventListener('change', (e) => {
+    if (state.x.directoryMode === 'flat') {
+      if (e.target.checked) selectMatchedEntries(); else deselectMatchedEntries();
+      return;
+    }
+    selectAllEntries(e.target.checked);
+  });
+  $('#x-sel-all-btn').addEventListener('click', () => {
+    if (state.x.directoryMode === 'flat') selectMatchedEntries();
+    else selectAllEntries(true);
+  });
+  $('#x-sel-clear').addEventListener('click', () => {
+    selectAllEntries(false);
+    if (state.x.directoryMode === 'flat') updateDirectoryStatus();
+  });
+  $('#x-search-open').addEventListener('click', openDirectorySearch);
+  $('#x-search-close').addEventListener('click', () => closeDirectorySearch(true));
+  $('#x-search-input').addEventListener('input', (e) => {
+    clearTimeout(directorySearchTimer);
+    const value = e.target.value;
+    directorySearchTimer = setTimeout(() => applyDirectoryQuery(value), 120);
+  });
+  $('#x-search-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeDirectorySearch(true);
+    }
+  });
+  $('#x-table').addEventListener('click', (e) => {
+    if (e.target.closest('#x-search-clear')) {
+      applyDirectoryQuery('');
+      const input = $('#x-search-input');
+      if (input) { input.value = ''; input.focus(); }
+    }
+  });
   $('#x-table').addEventListener('change', (e) => {
     const box = e.target.closest('.row-sel');
     if (box) toggleEntry(box.closest('tr').dataset.entry);
   });
   $('#x-table').addEventListener('keydown', (e) => {
-    const rows = [...document.querySelectorAll('#x-table tr[data-entry]')];
+    const tr = document.activeElement && document.activeElement.closest
+      ? document.activeElement.closest('#x-table tr[data-entry]') : null;
     if (e.key === ' ' || e.key === 'Spacebar') {
-      const tr = document.activeElement && document.activeElement.closest
-        ? document.activeElement.closest('#x-table tr[data-entry]') : null;
       if (!tr || !state.x.selSupported) return;
       e.preventDefault();
       toggleEntry(tr.dataset.entry);
       return;
     }
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    e.preventDefault();
+    if (state.x.expanded) {
+      focusEntryByOffset(e.key === 'ArrowDown' ? 1 : -1);
+      return;
+    }
+    const rows = [...document.querySelectorAll('#x-table tr[data-entry]')];
     const at = rows.indexOf(document.activeElement);
     if (at < 0) return;
-    e.preventDefault();
     const next = rows[at + (e.key === 'ArrowDown' ? 1 : -1)];
     if (next) next.focus();
   });
+  $('#x-table-wrap').addEventListener('scroll', onDirectoryScroll, { passive: true });
+  // A taller window or a wrapped footer changes the virtual row budget even
+  // when scrollTop does not change. Reuse the coalesced scroll render.
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(([entry]) => {
+      if (entry.contentRect.height > 0) onDirectoryScroll();
+    }).observe($('#x-table-wrap'));
+  }
   $('#x-show-all').addEventListener('click', () => {
-    state.x.expanded = true;
+    const x = state.x;
+    if (!x.path || x.loading || x.error) return;
+    if (!x.complete && x.info && x.info.entriesTruncated) {
+      loadFullDirectory({ expand: true });
+      return;
+    }
+    x.expanded = true;
+    renderExtract();
+  });
+  // 压缩后大小只影响展示：切换不重绘行、不发请求，显隐同步走同一函数。
+  $('#x-packed-toggle').addEventListener('click', () => {
+    state.x.showPacked = !state.x.showPacked;
+    syncPackedColumn();
+  });
+  $('#x-entries-cancel').addEventListener('click', () => {
+    cancelFullDirectory();
     renderExtract();
   });
   $('#x-start').addEventListener('click', startExtract);
@@ -3907,6 +5032,16 @@ function wireEvents() {
 
   // queue
   $('#q-list').addEventListener('click', async (e) => {
+    const save = e.target.closest('[data-save-password]');
+    if (save) {
+      save.disabled = true;
+      try {
+        await api('/jobs/retry-password-save', { id: save.dataset.savePassword });
+        toast('密码已保存到本机钥匙串', 'ok');
+      } catch (err) { toast(err.message, 'err'); }
+      finally { await refreshJobsNow(); save.disabled = false; }
+      return;
+    }
     const retry = e.target.closest('[data-retry]');
     if (retry) {
       retry.disabled = true;
@@ -3946,10 +5081,11 @@ function wireEvents() {
     }
     clearTimeout(qClearTimer);
     delete qClear.dataset.armed;
-    const jobsOnScreen = state.jobs.filter((j) => j.status !== 'queued' && j.status !== 'running').length;
     const historyCount = state.history.length;
-    await api('/jobs/clear', {});
-    if (historyOnly) {
+    const { removed: jobsOnScreen, retainedSaving } = await api('/jobs/clear', {});
+    if (retainedSaving) {
+      toast(`已清理 ${jobsOnScreen} 个任务 · 保留 ${retainedSaving} 个正在保存密码的任务`, 'info');
+    } else if (historyOnly) {
       toast(`已清除 ${historyCount} 条历史 · 输出文件未动`, 'ok');
     } else if (jobsOnScreen || historyCount) {
       const parts = [];
@@ -3967,13 +5103,22 @@ function wireEvents() {
   // keyboard
   document.addEventListener('keydown', (e) => {
     const mod = e.metaKey || e.ctrlKey;
-    if (!mod) return;
+    if (!mod || $('.batch-sheet')) return;
     if (e.key === '1') { e.preventDefault(); setView('compress', { instant: true }); }
     else if (e.key === '2') { e.preventDefault(); setView('extract', { instant: true }); }
     else if (e.key === '3') { e.preventDefault(); setView('queue', { instant: true }); }
     else if (e.key === 'o') {
       e.preventDefault();
       if (state.view === 'extract') $('#x-pick').click(); else $('#c-pick').click();
+    } else if (e.key === ',') {
+      e.preventDefault();
+      openSettings();
+    } else if (e.key === 'f' && state.view === 'extract') {
+      if (state.x.directoryMode === 'flat') { e.preventDefault(); const si = $('#x-search-input'); if (si) si.focus(); }
+      else if (state.x.path && searchSupported() && !state.x.loading && !state.x.error) {
+        e.preventDefault();
+        openDirectorySearch();
+      }
     } else if (e.key === 'Enter') {
       e.preventDefault();
       if (state.view === 'extract') startExtract();
@@ -3986,33 +5131,45 @@ async function verifyPassword() {
   const x = state.x;
   if (!x.pw || !x.path) return;
   const btn = $('#x-verify');
+  // 校验期间 Enter 仍可能重复触发：按钮禁用时忽略，避免旧请求回报
+  // 覆盖已成功解锁的新状态（并发竞态）。
+  if (btn.disabled || x.actionPending || x.loading) return;
+  const revision = x.passwordRevision;
+  const archiveSeq = x.archiveSeq;
+  const path = x.path;
+  const password = x.pw;
   btn.disabled = true;
   btn.textContent = '校验中';
-  const fail = (message) => {
-    state.x.error = message;
-    renderExtract();
-    // 密码错误后留在输入框里并全选，立刻重输不用再点一次（§5.2）。
-    const box = $('#x-pw');
-    box.focus();
-    box.select();
-  };
   try {
-    const r = await api('/inspect', { path: x.path, password: x.pw });
+    const r = await api('/inspect', { path, password });
+    if (x.archiveSeq !== archiveSeq || x.path !== path || x.pw !== password || x.passwordRevision !== revision) return;
     const info = r.info || {};
     // An encrypted archive answers a wrong password with the same
     // "needsPassword" payload as no password at all -- that is a failure,
     // not a success with an empty listing.
     if (info.needsPassword && !(info.entries || []).length) {
-      fail('密码不正确，或该文件已损坏');
+      showPasswordError('密码不正确，或该文件已损坏');
       return;
     }
-    state.x.info = info;
-    state.x.error = '';
+    // 仅数据加密（7z 未开 -mhe、加密 ZIP/RAR）的目录无需密码即可列举，
+    // inspect 无法区分密码对错；实际解密一个加密条目确认后再报“密码正确”。
+    if (info.encrypted
+        && (info.entries || []).some((e) => e.encrypted && !e.isDir)) {
+      await api('/verify-password', { path, password });
+      if (x.archiveSeq !== archiveSeq || x.path !== path || x.pw !== password || x.passwordRevision !== revision) return;
+    }
+    // 密码上下文变化：旧 entries 请求与旧完整列表全部作废，
+    // 不能让上一个密码的 complete／筛选结果泄漏到新上下文。
+    resetPasswordContextView(x);
+    acceptInspect(info);
+    x.passwordVerified = true;
+    x.error = '';
     toast('密码正确', 'ok');
     renderExtract();
     $('#x-start').focus();
   } catch (err) {
-    fail(err.message || '密码不正确，或该文件已损坏');
+    if (x.archiveSeq !== archiveSeq || x.path !== path || x.pw !== password || x.passwordRevision !== revision) return;
+    showPasswordError(err.message || '密码不正确，或该文件已损坏');
   } finally {
     btn.disabled = false;
     btn.textContent = '验证';
@@ -4094,8 +5251,9 @@ async function init() {
 
   // files passed on the command line (open -a Arca file.zip)
   if (BOOT.argv && BOOT.argv.length) {
-    const arch = BOOT.argv.find((p) => ARCHIVE_RE.test(p));
-    if (arch) loadArchive(arch);
+    const archives = archiveSelection(BOOT.argv);
+    if (archives.length > 1) startBatch(archives, BOOT.argv.length);
+    else if (archives.length) loadArchive(archives[0]);
     else addToCompress(BOOT.argv);
   }
 

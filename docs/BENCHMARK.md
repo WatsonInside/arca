@@ -196,3 +196,195 @@ symlink 本身未被修改。外置盘恢复后建议在原路径复跑一次 `m
   `coverage` 后运行 `coverage run -m unittest discover scripts`，但这会引入开发期
   依赖，仓库默认不安装。
 - 真实断电 / 磁盘写满 / 用户归档实验：不在本项目范围内，也不会作为基准运行。
+
+---
+
+## Task 6：最终大列表性能基准（冻结提交 `33837fb`，2026-12-10）
+
+> 本段只记录**实际跑过**的最终样本。**每档只有一次最终样本**，因此不宣称统计稳定性、
+> 不宣称普遍性能提升、也不宣称任何固定倍数改善。
+
+### 采样窗口与执行顺序
+
+- 最终采样窗口：**2026-12-10T02:50:54+0800 → 2026-12-10T02:51:14+0800**
+  （`window.txt` 记录 `RERUN_START` / `RERUN_END`）
+- 四条命令在同一个空闲窗口内**依次**执行，未并行其他测试；四条命令退出码均为 `0`。
+
+```bash
+scripts/benchmark_ui.py   --entries 50000
+scripts/benchmark_ui.py   --entries 100000
+scripts/hotspot_profile.py --entries 50000
+scripts/hotspot_profile.py --entries 100000
+```
+
+各原始 JSON 记录的调用信息：
+
+| JSON | 记录的调用信息 |
+| --- | --- |
+| `benchmark-ui-20261210-025100.json` | `command` = `scripts/benchmark_ui.py --entries 50000` |
+| `benchmark-ui-20261210-025106.json` | `command` = `scripts/benchmark_ui.py --entries 100000` |
+| `hotspot-profile-20261210-025107.json` | `parameters` = `{'entries': 50000, 'selection_count': 1000}` |
+| `hotspot-profile-20261210-025109.json` | `parameters` = `{'entries': 100000, 'selection_count': 1000}` |
+
+> hotspot JSON 不含 `command` 字段，上表填的是其 `parameters`（`entries` / `selection_count`）。
+
+### 环境（只写原始证据可确认的项）
+
+| 项 | 值 | 证据来源 |
+| --- | --- | --- |
+| 平台 | `macOS-27.3-arm64-arm-64bit-Mach-O` | hotspot JSON `machine.platform` |
+| 架构 | `arm64` | `machine.machine` |
+| Python | `3.13.12` | `machine.python` |
+| CPU 数 | `10` | `machine.cpu_count` |
+| 内存 | `17179869184` B | `machine.memory_bytes` |
+| hotspot `selection_count` | `1000` | `parameters.selection_count` |
+| Chrome 版本 | **原始证据未记录，本段不写** | — |
+| 7zz 版本 | **原始证据未记录，本段不写** | — |
+
+> 两份 UI JSON **不含** `machine` 字段；机器信息取自同一窗口内两份 hotspot JSON 的 `machine`。
+> 两份 UI JSON 也**不含** HEAD 字段；采集前已核对工作树为冻结提交 `33837fb` 且 tracked 工作区干净。
+
+### 原始 JSON 文件名
+
+| 文件 | 内容 | `when` |
+| --- | --- | --- |
+| `benchmark-ui-20261210-025100.json` | UI 50000 | `2026-12-10T02:50:54+0800` |
+| `benchmark-ui-20261210-025106.json` | UI 100000 | `2026-12-10T02:51:01+0800` |
+| `hotspot-profile-20261210-025107.json` | hotspot 50000 | `2026-12-10T02:51:09+0800` |
+| `hotspot-profile-20261210-025109.json` | hotspot 100000 | `2026-12-10T02:51:14+0800` |
+
+对应的 pstats 目录：`hotspot-profile-20261210-025107.json.pstats/`、`hotspot-profile-20261210-025109.json.pstats/`。
+
+### UI benchmark（两档完整指标）
+
+| 指标 | `--entries 50000` | `--entries 100000` |
+| --- | ---: | ---: |
+| `sample.archive_entries` | 50001 | 100001 |
+| `sample.requested_entries` | 50000 | 100000 |
+| `initial_200.painted_ms` | 271.4 | 1003.2 |
+| `initial_200.rows` | 200 | 200 |
+| `initial_200.nodes` | 1810 | 1810 |
+| `load_full.io_ms` | 545.4 | 199.4 |
+| `load_full.ready_ms` | 608.2 | 236.5 |
+| `load_full.rows` | 18 | 18 |
+| `load_full.nodes` | 176 | 176 |
+| `scroll_last.painted_ms` | 79.3 | 107.4 |
+| `scroll_last.rows` | 17 | 17 |
+| `scroll_last.nodes` | 167 | 167 |
+| `scroll_last.last_path` | `group-099/deep/needle-last.txt` | `group-099/deep/needle-last.txt` |
+| `filter_deep.painted_ms` | 233.0 | 245.1 |
+| `filter_deep.rows` | 1 | 1 |
+| `filter_deep.nodes` | 23 | 23 |
+| `filter_deep.matched` | 1 | 1 |
+| `filter_deep.filter_count` | `匹配 1 项 · 已选 1 项 · 筛选外仍选 50000 项` | `匹配 1 项 · 已选 1 项 · 筛选外仍选 100000 项` |
+| `filter_deep.first_path` | `group-099/deep/needle-last.txt` | `group-099/deep/needle-last.txt` |
+| `contract_ok` | `true` | `true` |
+| `problems` | `[]` | `[]` |
+
+`sample` 另记录 `initial_rows = 200`、`window_row_cap = 80`、`needle = group-099/deep/needle-last.txt`。
+
+### hotspot_profile（两档）
+
+| case | 50000 wall s | 50000 cpu s | 50000 计数 | 100000 wall s | 100000 cpu s | 100000 计数 |
+| --- | ---: | ---: | --- | ---: | ---: | --- |
+| `zip_inspect` | 0.3518 | 0.3508 | returned_entries=800，source_entries=50000 | 2.3059 | 2.2864 | returned_entries=800，source_entries=100000 |
+| `legacy_zip_plan` | 0.3280 | 0.3272 | source_entries=50000，fixed_entries=50000 | 0.6760 | 0.6744 | source_entries=100000，fixed_entries=100000 |
+| `slt_parse` | 0.2069 | 0.2060 | parsed_entries=50000 | 0.4045 | 0.4035 | parsed_entries=100000 |
+| `prune_covered` | 0.0670 | 0.0667 | kept_entries=50000 | 0.1336 | 0.1334 | kept_entries=100000 |
+| `selected_bytes` | 0.0530 | 0.0529 | selected_bytes=3200000 | 0.1060 | 0.1058 | selected_bytes=6400000 |
+
+`parameters`：50000 档 `{"entries": 50000, "selection_count": 1000}`；100000 档 `{"entries": 100000, "selection_count": 1000}`。
+
+`cleanup`：50000 档 `{"kept": false, "root": "removed"}`；100000 档 `{"kept": false, "root": "removed"}`（语料目录已删除）。
+
+### 三类时间必须分开读
+
+| 类别 | 字段 | 读法 |
+| --- | --- | --- |
+| **首屏绘制时间** | `initial_200.painted_ms` | 拖入归档 → 首屏 200 行绘制完成 |
+| **完整加载 I/O 时间** | `load_full.io_ms` | 列举 I/O，**不是 paint 时间** |
+| **完整加载就绪时间** | `load_full.ready_ms` | 含 I/O 的就绪时间，**不是 paint 时间** |
+| **滚动交互绘制时间** | `scroll_last.painted_ms` | 滚到最后一个条目后的绘制 |
+| **搜索交互绘制时间** | `filter_deep.painted_ms` | 输入 needle 后命中且统计为 1 项的绘制 |
+
+`load_full` 按脚本口径**只报 `io_ms` / `ready_ms`，不报 `painted_ms`**；
+**不得把 `load_full` 的 I/O 时间写成 paint 时间。**
+
+### 300 ms 复跑规则与首屏时间
+
+- 300 ms 复跑规则**只针对 `scroll_last` 与 `filter_deep`**。
+- 本次两档的 `scroll_last` / `filter_deep` 均未超过 300 ms，**未触发复跑**，每档只有一次最终样本。
+- **100000 档首屏 `initial_200.painted_ms` = 1003.2 ms，予以保留**；它不属于该 300 ms 规则的适用范围，
+  也不据此触发复跑。
+- **不得宣称所有交互均小于 300 ms。**
+
+### 与 `0f4e411` 基线的算术差（两次单样本）
+
+`0f4e411` 基线为 Task 5 合并之前的单次测量（`benchmark-ui-20261210-015225.json` / `benchmark-ui-20261210-015255.json`，`when` = `2026-12-10T01:52:19+0800` / `2026-12-10T01:52:50+0800`）。
+下表 Δ **只是两次单样本的算术差**，不构成统计结论，不代表任何方向的稳定趋势。
+
+| 指标 | 50000 基线 | 50000 最终 | Δ | 100000 基线 | 100000 最终 | Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `initial_200.painted_ms` | 333.2 | 271.4 | -61.8 | 1088.6 | 1003.2 | -85.4 |
+| `initial_200.nodes` | 1609 | 1810 | +201 | 1609 | 1810 | +201 |
+| `load_full.io_ms` | 566.1 | 545.4 | -20.7 | 229.2 | 199.4 | -29.8 |
+| `load_full.ready_ms` | 638.5 | 608.2 | -30.3 | 234.3 | 236.5 | +2.2 |
+| `load_full.nodes` | 157 | 176 | +19 | 157 | 176 | +19 |
+| `scroll_last.painted_ms` | 82.1 | 79.3 | -2.8 | 113.9 | 107.4 | -6.5 |
+| `scroll_last.nodes` | 149 | 167 | +18 | 149 | 167 | +18 |
+| `filter_deep.painted_ms` | 232.8 | 233.0 | +0.2 | 263.3 | 245.1 | -18.2 |
+| `filter_deep.nodes` | 21 | 23 | +2 | 21 | 23 | +2 |
+
+行数（`rows`）在两次单样本中相同：首屏 200、`load_full` 18、`scroll_last` 17、`filter_deep` 1。
+
+| hotspot case | 50000 基线 | 50000 最终 | Δ | 100000 基线 | 100000 最终 | Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `zip_inspect` | 0.3649 | 0.3518 | -0.0132 | 2.2650 | 2.3059 | +0.0408 |
+| `legacy_zip_plan` | 0.3348 | 0.3280 | -0.0067 | 0.7309 | 0.6760 | -0.0548 |
+| `slt_parse` | 0.2071 | 0.2069 | -0.0002 | 0.4163 | 0.4045 | -0.0118 |
+| `prune_covered` | 0.0663 | 0.0670 | +0.0006 | 0.1366 | 0.1336 | -0.0030 |
+| `selected_bytes` | 0.0714 | 0.0530 | -0.0183 | 0.1154 | 0.1060 | -0.0094 |
+
+DOM `nodes` 的差异与「每个数据行多一个压缩后大小列 `<td>`、表头多一个 `<th>`」这一结构变化一致：
+首屏 +201（200 行 + 1 表头）、`load_full` +19（18 行 + 1 表头）、`scroll_last` +18（17 行 + 1 表头）、
+`filter_deep` +2（1 行 + 1 表头）。这是**结构性差异**，不是性能指标。
+
+### 最终 1000 档证据
+
+**最终 1000 档已于 2026-12-10 03:13 补齐。**
+
+- 在双方任务结束后的无干扰窗口，总协调于整合提交 `98b29d9` 单独执行
+  `scripts/benchmark_ui.py --entries 1000`；产品源码与冻结提交 `33837fb` 相同，新增内容仅为测试和文档。
+- 实际窗口：`2026-12-10T03:13:08+0800 → 2026-12-10T03:13:13+0800`，记录于
+  `benchmark-1000-window.txt`；未并行其他测试或 benchmark。
+- 原始 JSON：`.tmp/arca-task6-final-build/benchmark-ui-20261210-031313.json`。
+- 使用新建隔离 venv、HOME／TMPDIR 和复制的已验证 `Arca-test.app` 启动器；这不是从零打包验证。
+- 每档仍只有一次最终样本，本档同样不作统计稳定性或普遍提升结论。
+
+| 指标 | `--entries 1000` |
+| --- | ---: |
+| `sample.archive_entries` | 1001 |
+| `sample.requested_entries` | 1000 |
+| `initial_200.painted_ms` | 130.3 |
+| `initial_200.rows` / `nodes` | 200 / 1810 |
+| `load_full.io_ms` / `ready_ms` | 35.7 / 142.2 |
+| `load_full.rows` / `nodes` | 18 / 176 |
+| `scroll_last.painted_ms` | 166.6 |
+| `scroll_last.rows` / `nodes` | 17 / 167 |
+| `scroll_last.last_path` | `group-099/deep/needle-last.txt` |
+| `filter_deep.painted_ms` | 184.1 |
+| `filter_deep.rows` / `nodes` | 1 / 23 |
+| `filter_deep.matched` | 1 |
+| `filter_deep.filter_count` | `匹配 1 项 · 已选 1 项 · 筛选外仍选 1000 项` |
+| `filter_deep.first_path` | `group-099/deep/needle-last.txt` |
+| `contract_ok` / `problems` | `true` / `[]` |
+
+历史 `build/benchmark-ui-20261027-001830.json` 属于更早提交及 `arca-ui-render` 不同合同，
+未用于上述结果。1000 档的 scroll／filter 均未超过 300 ms，未触发复跑。
+
+### 已保留但未纳入本表的样本
+
+- 2026-12-10 02:45 窗口曾采集过一组四档样本（`benchmark-ui-20261210-024539.json` / `-024545.json`、
+  `hotspot-profile-20261210-024546.json` / `-024548.json` 及其 `.pstats` 目录）。
+  该组样本**完整保留、未删除**，但**不纳入本段最终数值表**，也不作为结论依据。
+- 50000／100000 及 hotspot 数值均来自 02:50:54–02:51:14 窗口的最终样本；1000 档数值来自上述 03:13:08–03:13:13 的独立补测窗口。
