@@ -14,7 +14,9 @@ import tempfile
 import unicodedata
 
 APP_NAME = "Arca"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
+APP_BUILD = "14005"
+MIN_MACOS = "27.0"
 BUNDLE_ID = "com.arca.archive"
 
 UNITS = ("B", "KB", "MB", "GB", "TB")

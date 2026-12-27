@@ -33,6 +33,11 @@ class Tests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.bundle = self.make_bundle(self.root / 'Arca.app', '1.0.0')
+        # Installer fixtures emulate a supported Mac, even on older CI hosts.
+        # Boundary cases override this value with their own version matrix.
+        system = patch.object(a.platform, 'mac_ver', return_value=('27.0', (), 'arm64'))
+        system.start()
+        self.addCleanup(system.stop)
         for target, name, value in [(a, 'bundle_path', lambda: self.bundle),
                                     (a.util, 'state_path', lambda name: str(self.root / name))]:
             mock = patch.object(target, name, side_effect=value)
@@ -49,6 +54,7 @@ class Tests(unittest.TestCase):
     def make_bundle(self, path, version):
         (path / 'Contents/MacOS').mkdir(parents=True)
         (path / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+            'LSMinimumSystemVersion': '27.0',
             'CFBundleShortVersionString': version, 'CFBundleIdentifier': a.util.BUNDLE_ID}))
         executable = path / 'Contents/MacOS/Arca'
         executable.write_text('#!/bin/sh\nexit 0\n')
@@ -143,6 +149,33 @@ class Tests(unittest.TestCase):
         (self.bundle / 'Contents/MacOS/Arca').unlink()
         with self.assertRaises(a.UpdateError):
             a.bundle_version(self.bundle)
+
+    def test_update_rejects_old_macos_before_replacement(self):
+        original = self.bundle.stat().st_ino
+        with patch.object(a.platform, 'mac_ver', return_value=('26.9.9', (), 'arm64')):
+            state = self.install().snapshot()
+        self.assertEqual(state['phase'], 'error')
+        self.assertIn('macOS 27.0', state['error'])
+        self.assertEqual(self.bundle.stat().st_ino, original)
+        self.assertEqual(a.bundle_version(self.bundle), '1.0.0')
+        self.assertFalse(self.updater.marker.exists())
+
+    def test_update_system_version_boundaries(self):
+        for system, minimum, allowed in [('27', '27.0', True), ('27.0', '27.0.0', True),
+                ('27.9', '27.10', False), ('27.10', '27.9.1', True), ('28.0', '27.0', True),
+                ('26.9', '12.0', False), ('', '27.0', False), ('27.4', 'unknown', False),
+                ('27.4', None, False)]:
+            target = self.root / ('target-' + system + '-' + str(minimum))
+            (target / 'Contents').mkdir(parents=True)
+            info = {'LSMinimumSystemVersion': minimum} if minimum else {}
+            (target / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+            with self.subTest(system=system, minimum=minimum), patch.object(
+                    a.platform, 'mac_ver', return_value=(system, (), 'arm64')):
+                if allowed:
+                    a.check_system_requirement(target)
+                else:
+                    with self.assertRaises(a.UpdateError):
+                        a.check_system_requirement(target)
 
     def test_install_and_startup_success(self):
         inst = self.install()
@@ -555,6 +588,15 @@ if (!report || report.path !== '/ui-ready' || report.body.dom !== true) {
         self.assertEqual(result.returncode, 0,
                          'initial-page DOM readiness was false: ' + result.stdout + result.stderr)
 
+    def test_manual_release_is_current_but_never_installable(self):
+        release = {'tag_name': 'v1.0.0', 'assets': [{'name': 'Arca-1.0.0.dmg'}]}
+        info = self.updater._parse_release('owner/repo', release)
+        self.assertFalse(info['available'])
+        self.assertNotIn('url', info)
+        for variant in ({'tag_name': 'v1.0.1'}, {'prerelease': True}, {'draft': True}):
+            with self.assertRaises(a.UpdateError):
+                self.updater._parse_release('owner/repo', {**release, **variant})
+
     def test_relaunch_script_really_restarts_a_bundle(self):
         import subprocess
         import time
@@ -572,6 +614,10 @@ if (!report || report.path !== '/ui-ready' || report.body.dom !== true) {
         import threading
         threading.Thread(target=victim.wait, daemon=True).start()
         script = a.relaunch_script(victim.pid, bundle, log)
+        # Exercise the direct-exec fallback without opening an installed Arca
+        # via Launch Services, even on a developer's everyday machine.
+        self.assertEqual(script.count('/usr/bin/open '), 2)
+        script = script.replace('/usr/bin/open ', '/usr/bin/false ')
         child = subprocess.Popen(['/bin/sh', '-c', script], start_new_session=True,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL)

@@ -244,7 +244,9 @@ def compress(paths: list[str], base: str, out_path: str, level: int = 3,
     # inspector already walked before the job started.
     cmd = build_compress_cmd(binary, level, threads)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
-    with open(out_path, "wb") as out:
+    # An explicit overwrite already uses a distinct transaction path. Never
+    # truncate an existing file (or follow a link) if a name appeared meanwhile.
+    with open(out_path, "xb") as out:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out,
                                 stderr=subprocess.PIPE, bufsize=0)
         procs.register(proc)

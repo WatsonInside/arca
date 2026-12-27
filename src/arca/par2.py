@@ -3,8 +3,8 @@
 7-Zip has no parity records and RAR's ones need WinRAR, so the only realistic
 way to make an archive repairable is PAR2 -- still the format every recovery
 tool understands (MultiPar, QuickPar, SABnzbd).  We ship `par2cmdline`, built
-from source by `scripts/build_thirdparty.py` because neither the project nor
-Homebrew offers a portable macOS binary.
+from the upstream release source by `scripts/build_thirdparty.py` for both
+Apple Silicon and Intel, without a dependency on a package manager.
 
 Design choices worth knowing:
 

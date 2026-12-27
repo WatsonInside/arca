@@ -276,6 +276,7 @@ def make_pkg():
     write_installer_html(os.path.join(res, "welcome.html"), f"""
 <body style="font-family:-apple-system;font-size:13px;color:#222">
 <h2 style="margin:0 0 6px">安装 {APP} {VERSION}</h2>
+<p>需要 Apple Silicon Mac，运行 macOS {util.MIN_MACOS} 或更高版本。</p>
 <p>{APP} 是一个本地运行的压缩 / 解压工具：ZIP、7Z、RAR 解压，AES-256 加密，可分卷。</p>
 <p style="color:#666">安装位置：/Applications。除你主动触发的应用/引擎更新检查外，文件处理都在本机完成，不会把文件内容发送到任何服务器。</p>
 </body>""")
@@ -297,7 +298,8 @@ def make_pkg():
   <title>{APP} {VERSION}</title>
   <organization>{util.BUNDLE_ID}</organization>
   <domains enable_localSystem="true"/>
-  <options customize="never" require-scripts="false" rootVolumeOnly="true"/>
+  <options customize="never" require-scripts="false" rootVolumeOnly="true" hostArchitectures="arm64"/>
+  <volume-check><allowed-os-versions><os-version min="{util.MIN_MACOS}"/></allowed-os-versions></volume-check>
   <welcome file="welcome.html" mime-type="text/html"/>
   <conclusion file="conclusion.html" mime-type="text/html"/>
   <license file="license.txt" mime-type="text/plain"/>

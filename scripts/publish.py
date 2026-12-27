@@ -14,6 +14,7 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 from arca.appupdate import bundle_version
+from arca.util import MIN_MACOS
 
 
 
@@ -24,12 +25,14 @@ FILE_RE = re.compile(r'Arca-\d+\.\d+\.\d+(?=-mac\.tar\.xz|\.dmg|\.pkg)')
 def sync_readme(version: str, readme: Path) -> list[str]:
     """Keep the badge and the example filenames on the version we just built.
 
-    Only those two patterns are touched: prose that mentions an older release on
-    purpose (changelogs, notes) must survive untouched.
+    Update the macOS badge too, leaving historical release notes intact.
     """
     text = readme.read_text(encoding='utf-8')
     updated = FILE_RE.sub(f'Arca-{version}', text)
     updated = VERSION_RE.sub(f'v{version}', updated)
+    major = MIN_MACOS.split('.')[0]
+    updated = re.sub(r'/badge/macOS-\d+%2B-', f'/badge/macOS-{major}%2B-', updated)
+    updated = re.sub(r'alt="macOS \d+\+"', f'alt="macOS {major}+"', updated)
     if updated == text:
         return []
     readme.write_text(updated, encoding='utf-8')

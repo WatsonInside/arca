@@ -1,0 +1,36 @@
+{
+  "7z2606-mac-x64.tar.xz": {
+    "binary": "d54aa0864244abeef158772fbde3dd9bac2b93a54c564a76c4334c5a8bcaf35a",
+    "cpu": 16777223,
+    "length": 3054784,
+    "offset": 4096,
+    "sha256": "3af68b124052da7fc2a246c96b0bea6a68bfee389baa788f4cead1a133445586",
+    "size": 1025228,
+    "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac-x64.tar.xz"
+  },
+  "7z2606-mac.tar.xz": {
+    "binary": "56cf8eb2fdc6f9c0ac5d7a3cd238505814ac8ed6b88a7c64a7e3256036252c60",
+    "cpu": 16777228,
+    "length": 2993024,
+    "offset": 3063808,
+    "sha256": "b6f17920b4240940461dac8ef4009891881ac44d2a5ead625ede2ec8472185dd",
+    "size": 965712,
+    "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac.tar.xz"
+  },
+  "7z2606-src.tar.xz": {
+    "makefiles": [
+      "C/var_mac_arm64.mak",
+      "C/var_mac_x64.mak",
+      "CPP/7zip/Bundles/Alone2/makefile.gcc",
+      "CPP/7zip/cmpl_mac_arm64.mak",
+      "CPP/7zip/cmpl_mac_x64.mak",
+      "CPP/7zip/var_mac_arm64.mak",
+      "CPP/7zip/var_mac_x64.mak"
+    ],
+    "sha256": "a4e374c8f864f51df48c2cfd0e1413ec3b2ea030deae852d6a655402ebb61ac4",
+    "size": 1567328,
+    "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.tar.xz"
+  },
+  "distribution": "Upstream 7-Zip 26.06. Both unmodified Mach-O slices verified byte-for-byte. Equivalent packaging: lipo -create x64/7zz arm64/7zz -output 7zz. See source DOC/readme.txt for build instructions. RAR restriction: unRAR code may not be used to develop a RAR-compatible archiver.",
+  "universal": "b190ccc5220ac0f77fd739bde72639ef6dcd0a4644e56729d70b850a017aa74d"
+}

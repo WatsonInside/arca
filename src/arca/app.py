@@ -41,6 +41,7 @@ from . import integration
 from . import server as srv
 from . import stats
 from . import util
+from . import workspaces
 from .settings import Settings
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -245,6 +246,18 @@ def build_menu(app_name: str, delegate) -> None:
     app_menu.addItem_(NSMenuItem.separatorItem())
     app_menu.addItem_(_item(f"退出 {app_name}", "terminate:", "q"))
     app_item.setSubmenu_(app_menu)
+
+    workspace_item = NSMenuItem.alloc().init()
+    main.addItem_(workspace_item)
+    workspace = NSMenu.alloc().initWithTitle_("工作区")
+    for index, title in enumerate(("新建受保护工作区…", "打开工作区或恢复备份…", "备份工作区…", "检查与处理故障…")):
+        if index == 2:
+            workspace.addItem_(NSMenuItem.separatorItem())
+        action = _item(title, "selectWorkspace:")
+        action.setTarget_(delegate)
+        action.setTag_(index)
+        workspace.addItem_(action)
+    workspace_item.setSubmenu_(workspace)
 
     edit_item = NSMenuItem.alloc().init()
     main.addItem_(edit_item)
@@ -1403,6 +1416,10 @@ def _probe_services(ctx) -> dict:
 
 class ArcaDelegate(NSObject):
     @objc.IBAction
+    def selectWorkspace_(self, sender):
+        workspaces.choose(self.ctx, tuple(workspaces.COMMANDS)[sender.tag()], _run_on_main)
+
+    @objc.IBAction
     def openArcaSettings_(self, sender):
         win = getattr(self.ctx, "window", None)
         if win is None or win.attachedSheet() is not None:
@@ -1427,6 +1444,9 @@ class ArcaDelegate(NSObject):
         """
         ctx = getattr(self, "ctx", None)
         if ctx is not None:
+            if workspaces.running(ctx):
+                workspaces.notice('请先退出受保护工作区，避免中断正在进行的操作。')
+                return NSTerminateCancel
             heartbeat = getattr(ctx, "adaptive_heartbeat", None)
             if heartbeat is not None:
                 try:

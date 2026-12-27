@@ -11,9 +11,8 @@ Two install strategies exist because the projects publish different things:
     an official pre-built macOS binary inside a tarball -- 7-Zip only.
 ``source``
     a tagged source tarball compiled with the local toolchain -- zstd and
-    par2cmdline, because neither ships a portable macOS binary.  The recipes
-    are the same ones `scripts/build_thirdparty.py` uses to vendor them, so a
-    user-side update produces a binary built exactly like the bundled one.
+    par2cmdline. Component updates target the host architecture, while the
+    bundled tools are built for both macOS architectures.
 
 Everything is opt-in: a check only reads public metadata, and an install only
 happens after the user presses the button in the dialog.
@@ -60,6 +59,10 @@ NOTES_ZH = {
         ],
     },
     "par2": {
+        "2.1.0": [
+            ("fix", "修复多个目标共享数据块时，额外文件可能导致修复结果不稳定的问题。"),
+            ("speed", "并行加载恢复分卷，优化损坏文件的数据块扫描。"),
+        ],
         "0.8.1": [
             ("fix", "修复大文件（>4 GB）在 32 位构建下的处理问题。"),
             ("fix", "修复部分平台上的编译与 OpenMP 兼容问题。"),
@@ -581,7 +584,7 @@ SOURCE_RECIPES = {
         "tag": "v{version}",
         "archive": "par2cmdline-{version}.tar.gz",
         "compiler": "c++",
-        "flags": ["-O2", "-w", "-std=c++17", "-DHAVE_CONFIG_H",
+        "flags": ["-O2", "-w", "-std=c++17", "-DHAVE_CONFIG_H", "-mmacosx-version-min=12.0",
                   "-D_FILE_OFFSET_BITS=64", "-D_LARGEFILE_SOURCE", "-D_LARGE_FILES"],
         "sources": ["src/*.cpp"],
         "exclude": ["_test.cpp"],

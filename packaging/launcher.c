@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 static void drop_last_component(char *path) {
     char *slash = strrchr(path, '/');
@@ -71,13 +72,31 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* python argv: [argv0, main.py, <user args...>] */
-    char **args = calloc((size_t)argc + 2, sizeof(char *));
+    /* Use the embedded binary as Python's prefix anchor, not the shell's
+       python. Both modes ignore the system/user Python environment. */
+    char interpreter[PATH_MAX];
+    if (snprintf(interpreter, sizeof(interpreter), "%s/bin/python3.13", python_home) >= sizeof(interpreter)) return 1;
+    if (argc > 1 && strcmp(argv[1], "--protected") == 0) {
+        struct stat st;
+        char station[PATH_MAX];
+        umask(077);
+        if (argc < 3 || getuid() == 0 || getuid() != geteuid() || !realpath(argv[2], station) ||
+            strcmp(station, argv[2]) || lstat(station, &st) || !S_ISDIR(st.st_mode) ||
+            st.st_uid != getuid() || (st.st_mode & 07777) != 0700) {
+            fprintf(stderr, "Arca: protected workspace requires a private local directory (0700)\n");
+            return 2;
+        }
+        const char *keys[] = {"HOME", "CFFIXED_USER_HOME", "ARCA_HOME", "ARCA_BUILD_DIR", "TMPDIR", NULL};
+        for (int i=0; keys[i]; i++) if (setenv(keys[i], station, 1)) return 2;
+        if (setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin", 1) || chdir(station)) return 2;
+    }
+    char **args = calloc((size_t)argc + 3, sizeof(char *));
     if (!args) return 1;
-    args[0] = (char *)"python";
-    args[1] = script;
-    for (int i = 1; i < argc; i++) args[i + 1] = argv[i];
-    args[argc + 1] = NULL;
+    args[0] = interpreter;
+    args[1] = (char *)"-ISB";
+    args[2] = script;
+    for (int i = 1; i < argc; i++) args[i + 2] = argv[i];
+    args[argc + 2] = NULL;
 
-    return py_main(argc + 1, args);
+    return py_main(argc + 2, args);
 }

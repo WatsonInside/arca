@@ -1,10 +1,12 @@
 """Conservative, same-volume application updates from a configured GitHub release."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import platform
 import plistlib
 import re
 import shlex
@@ -136,6 +138,22 @@ def fetch_digest(asset, sidecar, repo, tag, name):
     if isinstance(digest, str) and re.fullmatch(r'sha256:[0-9a-fA-F]{64}', digest):
         return digest[7:].lower()
     raise UpdateError("缺少可信 SHA256 摘要，已放弃更新")
+
+
+def check_system_requirement(bundle):
+    """Reject incompatible updates before moving the installed application."""
+    def parts(value):
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}', value):
+            raise UpdateError('无法确认 macOS 版本，已放弃更新')
+        values = tuple(map(int, value.split('.')))
+        return values + (0,) * (3 - len(values))
+
+    with (Path(bundle) / 'Contents/Info.plist').open('rb') as stream:
+        minimum = plistlib.load(stream).get('LSMinimumSystemVersion')
+    required = max(parts(util.MIN_MACOS), parts(minimum))
+    if parts(platform.mac_ver()[0]) < required:
+        label = minimum if parts(minimum) == required else util.MIN_MACOS
+        raise UpdateError(f'更新需要 macOS {label} 或更高版本，已保留原应用')
 
 
 def verify_signature(bundle):
@@ -399,6 +417,12 @@ class Updater:
             raise UpdateError("更新资产格式异常")
         matching = [a for a in assets if isinstance(a, dict) and a.get('name') == name]
         sidecars = [a for a in assets if isinstance(a, dict) and a.get('name') == name + '.sha256']
+        # A minimum OS transition may publish manual installers only. Never
+        # treat them as an installable update, or relax checks for newer tags.
+        if not matching and not sidecars and latest == self.current:
+            return {'ok': True, 'latest': latest, 'available': False,
+                    'highlights': str(release.get('body') or '')[:10000],
+                    'released': str(release.get('published_at') or '')[:10]}
         if len(matching) != 1 or len(sidecars) > 1:
             raise UpdateError("缺少唯一的应用更新资产")
         asset = matching[0]
@@ -704,6 +728,7 @@ class Installer:
 
     def _run(self):
         temporary = None
+        lease = None
         try:
             updater = self.updater
             current = updater.bundle
@@ -737,7 +762,13 @@ class Installer:
             new = unpack(archive, temporary)
             if bundle_version(new) != self.info['latest'] or not verify_signature(new):
                 raise UpdateError("应用更新包自校验失败")
+            check_system_requirement(new)
             self._set(phase='install', message='正在安装应用更新')
+            lease = (current / 'Contents/MacOS/Arca').open('rb')
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise UpdateError('请先退出受保护工作区，再更新应用。') from None
             old = current.with_name(f'.Arca-old-{int(time.time())}-{uuid.uuid4().hex}.app')
             os.replace(current, old)
             try:
@@ -759,5 +790,7 @@ class Installer:
         except Exception as exc:
             self._set(phase='error', error=str(exc), message=str(exc))
         finally:
+            if lease is not None:
+                lease.close()
             if temporary is not None:
                 shutil.rmtree(temporary, ignore_errors=True)

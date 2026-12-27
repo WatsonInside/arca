@@ -1,3 +1,3 @@
 """Arca — a small, careful archive utility for macOS."""
 
-__version__ = "1.0.0"
+from .util import APP_VERSION as __version__

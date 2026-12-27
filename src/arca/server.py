@@ -213,6 +213,10 @@ class Handler(BaseHTTPRequestHandler):
         kills the worker mid-write and leaves a half-written archive behind.
         """
         manager = getattr(self.ctx, "manager", None)
+        from .workspaces import running
+        if running(self.ctx):
+            self._err(f"请先退出受保护工作区，再{action}", 409)
+            return True
         active = manager.active_count() if manager is not None else 0
         if active:
             self._err(f"还有 {active} 个任务正在进行，完成后才能{action}", 409)

@@ -300,6 +300,11 @@ class HelperBinarySelectionTests(unittest.TestCase):
                 (path, source), _user, bundled = self._select(module, old, new)
                 self.assertEqual((path, source), (str(bundled), "bundled"))
 
+    def test_bundled_par2_210_supersedes_installed_200(self):
+        choice, user, bundled = self._select(par2, "2.0.0", "2.1.0")
+        self.assertEqual(choice, (str(bundled), "bundled"))
+        self.assertEqual(par2.version_of(str(user)), "2.0.0")
+
     def test_newer_user_component_still_wins(self):
         for module, bundled_version, user_version in (
                 (par2, "2.0.0", "2.1.0"), (zst, "1.5.7", "1.5.8")):
@@ -343,7 +348,11 @@ class Par2TwoSourceRecipeTests(unittest.TestCase):
 
         runtime = components.SOURCE_RECIPES["par2"]
         bundled = build_thirdparty.RECIPES["par2"]
-        self.assertEqual(bundled["version"], "2.0.0")
+        self.assertEqual(bundled["version"], "2.1.0")
+        self.assertEqual(bundled["sha256"], "058addde4a28cf2ec5a010e997a47ffe4872bfcf0812b2fbd27c1762762f2ea6")
+        self.assertEqual(runtime["flags"], bundled["flags"])
+        self.assertTrue(bundled["source"].format(version=bundled["version"]).endswith(
+            "/releases/download/v2.1.0/par2cmdline-2.1.0.tar.gz"))
         for spec in (runtime, bundled):
             self.assertIn("include", spec["includes"])
             self.assertIn("libs/cxxopts", spec["includes"])

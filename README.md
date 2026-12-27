@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/macOS-12%2B-0b0d14?style=flat-square&logo=apple&logoColor=white" alt="macOS 12+">
-  <img src="https://img.shields.io/badge/release-v1.3.0-6d6df8?style=flat-square" alt="v1.3.0">
+  <img src="https://img.shields.io/badge/macOS-27%2B-0b0d14?style=flat-square&logo=apple&logoColor=white" alt="macOS 27+">
+  <img src="https://img.shields.io/badge/release-v1.4.0-6d6df8?style=flat-square" alt="v1.4.0">
   <img src="https://img.shields.io/badge/7--Zip-26.06-38bdf8?style=flat-square" alt="7-Zip 26.06">
   <img src="https://img.shields.io/badge/license-Apache--2.0-0b0d14?style=flat-square" alt="Apache-2.0">
   <img src="https://img.shields.io/badge/%E6%96%87%E4%BB%B6-%E4%B8%8D%E4%B8%8A%E4%BC%A0-10a35a?style=flat-square" alt="文件不上传">
@@ -14,10 +14,10 @@ Arca 是一个 macOS 原生压缩 / 解压工具。它不追求"支持一切格�
 **看清里面有什么、选对参数、知道会发生什么**，然后才开始。
 
 - 原生窗口（NSWindow + WKWebView），不是网页壳子；拖放、右键、默认打开方式都接进系统。
-- 内置 7-Zip 26.06 / zstd 1.5.7 / par2 2.0.0，装完即用，不需要额外装命令行工具。
+- 内置 7-Zip 26.06 / zstd 1.5.7 / par2 2.1.0，装完即用，不需要额外装命令行工具。
 - 全程本机完成，文件不上传。联网只有两件事：检查更新（装不装由你决定），以及一条可关闭的匿名使用统计（见下文，首次启动时会先征求你的同意）。
 
-[1.3.0 更新说明](docs/RELEASE-1.3.0.md) · 完整目录搜索、多归档解压确认与任务通知改进。
+[1.4.0 更新说明](docs/RELEASE-1.4.0.md) · 受保护工作区、覆盖压缩恢复与空间检查、PAR2 2.1.0。
 
 真实界面是这样的（浅色与深色都跟随系统）：
 
@@ -38,30 +38,32 @@ Arca 是一个 macOS 原生压缩 / 解压工具。它不追求"支持一切格�
 
 **方式一 · 下载安装包**（推荐）
 
+**从 1.4.0 起需要 Apple Silicon Mac，最低系统为 macOS 27.0。** 如果仍在使用 macOS 26 或更早版本，请保留原版，不要在旧版应用内接受此次更新。
+
 到 [Releases](https://github.com/WatsonInside/arca/releases/latest) 下载最新版：
 
 | 产物 | 文件名 | 说明 |
 | --- | --- | --- |
 | 磁盘映像 | `Arca-<版本>.dmg` | 打开后把 **Arca** 拖进 **Applications** |
 | 安装包 | `Arca-<版本>.pkg` | 双击安装，含欢迎页与许可页 |
-| 免安装 | `Arca-<版本>-mac.tar.xz` | 解包后直接运行，也是应用自更新用的格式 |
+
+此次只提供手动安装。旧版更新器不检查最低系统要求，检查更新时可能提示缺少更新资产。安装前请退出 Arca，独立备份应用和资料，并核对 SHA-256。
 
 ```bash
 # 校验下载是否完整（摘要与 Release 里的 .sha256 一致）
-shasum -a 256 ~/Downloads/Arca-1.3.0.dmg
+shasum -a 256 ~/Downloads/Arca-1.4.0.dmg
 ```
 
 **方式二 · 从源码构建**
 
 ```bash
-python3 -m venv build/venv && build/venv/bin/pip install pyobjc-framework-Cocoa pyobjc-framework-WebKit pyobjc-framework-Security pyobjc-framework-LocalAuthentication
-build/venv/bin/python scripts/build_thirdparty.py   # 编译 zstd / par2（universal）
-build/venv/bin/python scripts/bundle.py             # 组装 release/Arca.app
-build/venv/bin/python scripts/package.py            # 生成 dist/*.dmg 与 *.pkg
+export ARCA_BUILD_DIR="$(mktemp -d)"
+make setup  # 使用 CPython 3.13.12
+# 按 docs/BUILD-PREFLIGHT.md 准备独立的可嵌入运行时并设置 ARCA_PYTHON
+make bundle
 ```
 
-> **首次打开提示"无法验证开发者"**：应用尚未做 Apple 公证（需要付费开发者账号）。
-> 右键点图标 → **打开** → 再点"打开"，或到「系统设置 → 隐私与安全性」底部点"仍要打开"。只需一次。
+> 未使用 Developer ID 发行签名，未做 Apple 公证。如果 macOS 阻止安装或打开，请停止操作，不要关闭系统保护。
 
 ---
 
@@ -171,7 +173,7 @@ Arca.app/Contents/
 
 **已知限制**（完整 12 条在[工程笔记](docs/ENGINEERING-NOTES.md#已知限制)）
 
-1. **未签名公证**：首次打开需右键"打开"一次。这也是 Touch ID 保护密码暂时不可用的原因
+1. **未做 Developer ID 签名及公证**：首次打开可能被阻止。Touch ID 保护密码暂时不可用
    （钥匙串 ACL 需要签名 entitlement）。
 2. **RAR 创建**依赖本机 WinRAR 命令行；解压开箱可用。
 3. **`.tar.zst` 不支持加密与分卷**：zstd 是流格式，需要保密或分卷请用 7Z / ZIP。

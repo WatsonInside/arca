@@ -15,16 +15,17 @@
   完成，直接丢弃 staging（旧集合没有被碰过）。
 * PAR2 默认 best-effort：归档切换成功即算成功；PAR2 失败保留新归档、不恢复
   旧 PAR2（避免新旧混用），结果带 par2Error。
-* 不宣称多文件集合的"单次原子"：能保证的是任一点崩溃后可以确定地前滚或
-  丢弃 staging，不丢旧集合。
+* 多文件集合不是单次原子操作。只在新旧身份和每个名字的归属明确时前滚；
+  旧版无身份凭据的事务或冲突残件保留现场，不做推断性删除。
 """
 from __future__ import annotations
 
+import ctypes
 import glob
 import json
 import os
 import re
-import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -32,7 +33,7 @@ import uuid
 
 from . import util
 
-SCHEMA = 1
+SCHEMA = 2
 _STATE_DIR = "archive-txns"
 
 
@@ -64,27 +65,65 @@ def _manifest_path(txn_id: str) -> str:
 
 def _save(manifest: dict) -> None:
     path = _manifest_path(manifest["id"])
-    util.write_json(path, manifest)
+    util.write_json(path, manifest, strict=True)
 
 
 def _remove(path: str) -> None:
     try:
-        if os.path.isdir(path) and not os.path.islink(path):
-            shutil.rmtree(path, ignore_errors=True)
-        elif os.path.lexists(path):
-            os.remove(path)
-    except OSError:
+        os.unlink(path)
+    except FileNotFoundError:
         pass
 
 
 def _glob_owned(base: str) -> list[str]:
-    """staging/backup 文件：base 本身、base.NNN 分卷、以及备份加的 sidecar 后缀。"""
-    found = []
-    for cand in glob.glob(glob.escape(base) + "*"):
-        found.append(cand)
+    """只处理确切的暂存名及其数字分卷，不靠前缀猜测归属。"""
+    found = _glob_parts(base)
     if os.path.lexists(base):
         found.append(base)
     return sorted(set(found))
+
+
+def output_exists(target):
+    return bool(os.path.lexists(target) or os.path.lexists(target + '.1000') or _glob_parts(target)
+                or _par2_files(target) or _par2_files(target + '.001'))
+
+
+def _stamp(path):
+    """Cheap rename-stable identity, not proof against in-place edits."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise TxnError('覆盖对象不是独立普通文件，请另存。')
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+
+
+def _require(condition):
+    if not condition:
+        raise TxnError('覆盖事务的文件或目录已变化，已停止切换。请保留现场并核对。')
+
+
+def _transfer(src, dst, expected, parent):
+    # As in protected mode, bind both names to one descriptor and let the
+    # filesystem refuse an occupied destination. No check-then-replace fallback.
+    folder, name = os.path.split(src)
+    directory, target = os.path.split(dst)
+    _require(folder == directory and name and target and expected)
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        st = os.fstat(fd)
+        _require([st.st_dev, st.st_ino] == parent and _stamp(src) == expected)
+        rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                           ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        if rename(fd, os.fsencode(name), fd, os.fsencode(target), 0x04):  # RENAME_EXCL
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), dst)
+    finally:
+        os.close(fd)
+    _require(_stamp(dst) == expected)
 
 
 class ArchiveTxn:
@@ -93,17 +132,29 @@ class ArchiveTxn:
         self.id = manifest["id"]
         self.target = manifest["target"]
         self.staging = manifest["staging"]
+        self.verified = None
 
     def _backup(self, path: str) -> str:
         return self.manifest["backups"][path]
 
 
 def _par2_files(path: str) -> list[str]:
-    try:
-        from . import par2 as par2_mod
-        return par2_mod.recovery_files(path)
-    except Exception:
-        return []
+    from . import par2 as par2_mod
+    return [p for p in par2_mod.recovery_files(path)
+            if p.startswith(path) and re.fullmatch(
+                r'(?:\.vol[0-9]+[+-][0-9]+)?\.par2', p[len(path):], re.I)]
+
+
+def _members(target):
+    _require(not os.path.lexists(target + '.1000'))
+    return inventory(set(_glob_owned(target) + _par2_files(target)
+                         + _par2_files(target + '.001')))
+
+
+def inventory(paths):
+    stamps = {p: _stamp(p) for p in paths}
+    _require(all(stamps.values()))
+    return stamps
 
 
 def begin(job_id: str, target: str, *, par2_percent: int = 0,
@@ -114,23 +165,17 @@ def begin(job_id: str, target: str, *, par2_percent: int = 0,
     base = os.path.basename(target)
     txn_id = "%s-%s" % (job_id, uuid.uuid4().hex[:8])
     staging = os.path.join(folder, ".%s.arca-txn-%s" % (base, txn_id))
-    old = [target] + _glob_parts(target) + _par2_files(target)
+    old = _members(target)
+    _require(not _glob_owned(staging))
     backups = {}
-    for path in old:
-        if not os.path.exists(path):
-            continue
-        suffix = ""
-        if re.search(r"\.\d{3}$", path) and path != target:
-            suffix = path[-4:]
-        elif path.endswith(".par2") or path.endswith(".PAR2"):
-            suffix = "-par2-%d.par2" % len(backups)
+    for index, path in enumerate(sorted(old)):
         backups[path] = os.path.join(
-            folder, ".%s.arca-backup-%s%s" % (base, txn_id, suffix))
+            folder, ".%s.arca-backup-%s-%d" % (base, txn_id, index))
     manifest = {
         "schema": SCHEMA, "id": txn_id, "job": job_id,
         "created": time.time(), "phase": "staging",
         "target": target, "staging": staging,
-        "backups": backups,
+        "backups": backups, "originals": old, "parent": list(util.directory_identity(folder)),
         "par2": {"percent": int(par2_percent or 0),
                  "single": bool(par2_single) and par2_percent > 0},
     }
@@ -180,7 +225,15 @@ def verify(engine, files: list[str], password: str = "", fmt: str = "") -> None:
 
 def abort(txn: ArchiveTxn) -> None:
     """切换前失败/取消：只清理 staging 与 manifest，旧集合不动。"""
-    for path in _glob_owned(txn.staging):
+    if txn.manifest['phase'] != 'staging':
+        return  # Never discard recovery material after the first durable intent.
+    _check_location(txn)
+    files = inventory(_glob_owned(txn.staging))
+    if txn.verified is not None and files != txn.verified:
+        _save(dict(txn.manifest, phase='hold'))
+        raise TxnError('回读期间暂存文件变化，已保留现场。请核对输出目录。')
+    for path, stamp in files.items():
+        _require(_stamp(path) == stamp)
         _remove(path)
     _remove(_manifest_path(txn.id))
 
@@ -194,11 +247,75 @@ def _map_moves(txn: ArchiveTxn, new_files: list[str]) -> list[dict]:
         elif path.startswith(staging + ".") and re.fullmatch(r"\.\d{3}", path[len(staging):]):
             suffix = path[len(staging):]
         else:
-            continue
+            raise TxnError('新归档文件不可识别')
         moves.append({"src": path, "dst": txn.target + suffix})
     if not moves:
         raise TxnError("新归档文件不可识别")
+    if list(new_files) != [staging]:
+        _require(list(new_files) == ['%s.%03d' % (staging, i + 1) for i in range(len(moves))])
+        _require(not os.path.lexists(staging + '.1000'))
     return moves
+
+
+def _check_location(txn):
+    folder, name = os.path.split(txn.target)
+    _require(os.path.isabs(folder) and name not in ('', '.', '..')
+             and re.fullmatch(r'[A-Za-z0-9_-]+-[0-9a-f]{8}', txn.id)
+             and list(util.directory_identity(folder)) == txn.manifest['parent']
+             and txn.staging == os.path.join(folder, '.%s.arca-txn-%s' % (name, txn.id)))
+
+
+def _switch(txn):
+    """Validate the complete state before replaying even one rename."""
+    _check_location(txn)
+    m = txn.manifest
+    old, backups, moves = m['originals'], m['backups'], m['moves']
+    folder, name = os.path.split(txn.target)
+    _require(set(old) == set(backups) and m['phase'] in ('switching', 'cleanup'))
+    for index, path in enumerate(sorted(old)):
+        _require(path.startswith(txn.target) and os.path.dirname(path) == folder
+                 and re.fullmatch(r'(?:\.[0-9]{3})?(?:(?:\.vol[0-9]+[+-][0-9]+)?\.par2)?',
+                                  path[len(txn.target):], re.I)
+                 and backups[path] == os.path.join(folder, '.%s.arca-backup-%s-%d' %
+                                                    (name, txn.id, index)))
+    _require(moves == _map_moves(txn, [move['src'] for move in moves]))
+    new = m['encoded']
+    _require({move['dst'] for move in moves} == set(new) and len(new) == len(moves))
+    current = _members(txn.target)
+    _require(set(current) <= set(old) | set(new))
+    for path, stamp in old.items():
+        saved = _stamp(backups[path])
+        _require(stamp and (saved == stamp or (saved is None and
+                 (m['phase'] == 'cleanup' or current.get(path) == stamp))))
+        if path in current and current[path] != new.get(path):
+            _require(m['phase'] == 'switching' and saved is None and current[path] == stamp)
+    for move in moves:
+        src, dst = move['src'], move['dst']
+        staged = _stamp(src)
+        _require(new[dst] and ((staged is None and current.get(dst) == new[dst]) or
+                 (m['phase'] == 'switching' and staged == new[dst]
+                  and (dst not in current or current[dst] == old.get(dst)))))
+    if m['phase'] == 'switching':
+        for path, stamp in old.items():
+            if current.get(path) == stamp:
+                _hit('switch-old')
+                _transfer(path, backups[path], stamp, m['parent'])
+        _hit('switch-new')
+        for move in moves:
+            src, dst = move['src'], move['dst']
+            if _stamp(src) is not None:
+                _transfer(src, dst, new[dst], m['parent'])
+        _require(_members(txn.target) == new)
+        util._fsync_directory(folder)
+        m['phase'] = 'cleanup'
+        _save(m)
+        _hit('switch-cleanup')
+    _require(_members(txn.target) == new)
+    for path, backup in backups.items():
+        if _stamp(backup) is not None:
+            _require(_stamp(backup) == old[path])
+            _remove(backup)
+    util._fsync_directory(folder)
 
 
 def commit(txn: ArchiveTxn, engine, new_files: list[str], *,
@@ -209,40 +326,37 @@ def commit(txn: ArchiveTxn, engine, new_files: list[str], *,
         raise RuntimeError("已取消")
     manifest = dict(txn.manifest)
     moves = _map_moves(txn, new_files)
+    _check_location(txn)
+    _require(_members(txn.target) == manifest['originals']
+             and set(_glob_owned(txn.staging)) == set(new_files)
+             and all(not os.path.lexists(p) for p in manifest['backups'].values()))
+    if txn.verified is not None:
+        _require(inventory(new_files) == txn.verified)
+    manifest['encoded'] = {}
+    for move in moves:
+        stamp = _stamp(move['src'])
+        _require(stamp is not None)
+        if txn.verified is not None:
+            _require(stamp == txn.verified[move['src']])
+        fd = os.open(move['src'], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        manifest['encoded'][move['dst']] = stamp
+    util._fsync_directory(os.path.dirname(txn.target))
+    if cancel is not None and cancel.is_set():
+        raise RuntimeError('已取消')
     manifest["phase"] = "switching"
     manifest["moves"] = moves
-    manifest["old"] = [p for p in manifest["backups"] if os.path.exists(p)]
     _save(manifest)
+    txn.manifest = manifest
     _hit("switch-manifest")
     try:
-        for path in manifest["old"]:
-            _hit("switch-old")
-            os.replace(path, manifest["backups"][path])
-        _hit("switch-new")
-        for move in moves:
-            if os.path.exists(move["src"]):
-                if os.path.exists(move["dst"]):
-                    _remove(move["src"])
-                else:
-                    os.replace(move["src"], move["dst"])
-    except SimulatedCrash:
-        raise
-    except Exception as exc:
-        # 切换失败尽量回滚已改名的旧文件，保证启动后仍能恢复。
-        try:
-            for path in manifest["old"]:
-                backup = manifest["backups"][path]
-                if os.path.exists(backup) and not os.path.exists(path):
-                    os.replace(backup, path)
-        except OSError:
-            pass
-        raise TxnError("切换新归档失败：%s" % exc)
-
-    manifest["phase"] = "cleanup"
-    _save(manifest)
-    _hit("switch-cleanup")
-    for backup in manifest["backups"].values():
-        _remove(backup)
+        _switch(txn)
+    except OSError as exc:
+        raise TxnError('切换新归档失败，已保留事务现场。请核对输出目录，勿重复提交。') from exc
+    _remove(_manifest_path(txn.id))
     result = {"files": [m["dst"] for m in moves], "par2": None,
               "par2Error": ""}
     par2_conf = manifest.get("par2") or {}
@@ -264,20 +378,22 @@ def commit(txn: ArchiveTxn, engine, new_files: list[str], *,
             }
         except Exception as exc:  # 归档本身已经切换成功：PAR2 只是尽力而为
             result["par2Error"] = str(exc)
-    _remove(_manifest_path(txn.id))
     return result
 
 
 # --------------------------------------------------------------- recovery
 def _load_pending() -> list[dict]:
     pending = []
-    for path in sorted(glob.glob(os.path.join(_root(), "*.json"))):
+    for path in sorted(glob.glob(os.path.join(glob.escape(_root()), "*.json"))):
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
         except (OSError, ValueError):
             continue
-        if data.get("schema") != SCHEMA or not data.get("id"):
+        if not isinstance(data, dict) or not isinstance(data.get('id'), str):
+            continue
+        if data.get("schema") != SCHEMA:
+            print('[arca] 未识别或旧版覆盖记录，已保留现场，请核对后再操作。', file=sys.stderr)
             continue
         if os.path.basename(path) != data["id"] + ".json":
             continue
@@ -289,36 +405,23 @@ def recover_pending(engine=None) -> list[str]:
     """启动时（或测试里）恢复未完成的覆盖压缩，返回处理过的 txn id。"""
     handled = []
     for manifest in _load_pending():
-        txn = ArchiveTxn(manifest)
-        phase = manifest.get("phase")
-        if phase == "staging":
-            # 压缩还没跑完：staging 可能残缺，旧集合从未被触碰。
-            for path in _glob_owned(txn.staging):
-                _remove(path)
-        else:
-            # switching/cleanup：幂等前滚。先把尚未改名的旧集合补到备份名
-            # （switch-manifest / switch-old 处崩溃时旧名可能还在），再落新名。
-            for path, backup in (manifest.get("backups") or {}).items():
-                if os.path.exists(path) and not os.path.exists(backup):
-                    try:
-                        os.replace(path, backup)
-                    except OSError:
-                        pass
-            moves = manifest.get("moves") or []
-            for move in moves:
-                src, dst = move.get("src"), move.get("dst")
-                if not src or not dst:
-                    continue
-                if os.path.exists(dst):
-                    _remove(src)
-                elif os.path.exists(src):
-                    os.replace(src, dst)
-            for backup in (manifest.get("backups") or {}).values():
-                _remove(backup)
+        try:
+            txn = ArchiveTxn(manifest)
+            if manifest['phase'] == 'staging':
+                abort(txn)
+                handled.append(txn.id)
+                continue
+            _switch(txn)
+            _remove(_manifest_path(txn.id))
+        except (TxnError, OSError, KeyError, TypeError, ValueError):
+            print('[arca] 覆盖事务未解决，已保留现场。请核对目标、备份和临时文件。', file=sys.stderr)
+            continue
+        handled.append(txn.id)
+        if manifest.get('par2'):
             par2_conf = manifest.get("par2") or {}
             percent = int(par2_conf.get("percent") or 0)
             if percent > 0 and engine is not None and getattr(engine, "par2", None):
-                files = [m["dst"] for m in moves if os.path.exists(m["dst"])]
+                files = [m["dst"] for m in manifest['moves']]
                 try:
                     from . import par2 as par2_mod
                     par2_mod.create(engine.par2, files, percent,
@@ -327,6 +430,4 @@ def recover_pending(engine=None) -> list[str]:
                 except Exception as exc:  # noqa: BLE001
                     print("[arca] 恢复覆盖压缩时生成 PAR2 失败: %r" % (exc,),
                           file=sys.stderr)
-        _remove(_manifest_path(txn.id))
-        handled.append(txn.id)
     return handled

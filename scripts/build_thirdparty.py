@@ -1,11 +1,6 @@
 """Build the two helper binaries Arca ships next to 7-Zip.
 
-Neither project publishes a macOS binary:
-
-* zstd          -- releases carry source tarballs and Windows zips only
-* par2cmdline   -- Homebrew's bottle needs libomp, so it is not portable
-
-So we compile both from the tagged sources ourselves and put a *universal*
+We compile both from upstream sources ourselves and put a *universal*
 (arm64 + x86_64) executable in vendor/.  The same recipes are reused at
 runtime when the user updates a component from the settings panel, which is
 why they live here as plain data (`RECIPES`).
@@ -16,6 +11,7 @@ why they live here as plain data (`RECIPES`).
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -32,13 +28,12 @@ VENDOR = os.path.join(ROOT, "vendor")
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-# The bundled versions.  `codeload` is used instead of github.com because the
-# plain github.com host is unreachable from a lot of networks while the
-# archive endpoint is served from a different origin.
+# Use the published release assets, not regenerated tag archives.
 RECIPES = {
     "zstd": {
         "version": "1.5.7",
-        "source": "https://codeload.github.com/facebook/zstd/tar.gz/refs/tags/v{version}",
+        "source": "https://github.com/facebook/zstd/releases/download/v{version}/zstd-{version}.tar.gz",
+        "sha256": "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3",
         "compiler": "cc",
         "flags": ["-O2", "-DNDEBUG", "-DXXH_NAMESPACE=ZSTD_", "-DZSTD_MULTITHREAD",
                   "-DZSTD_DISABLE_ASM"],
@@ -57,10 +52,11 @@ RECIPES = {
         "version_re": r"v([0-9]+\.[0-9]+\.[0-9]+)",
     },
     "par2": {
-        "version": "2.0.0",
-        "source": "https://codeload.github.com/Parchive/par2cmdline/tar.gz/refs/tags/v{version}",
+        "version": "2.1.0",
+        "source": "https://github.com/Parchive/par2cmdline/releases/download/v{version}/par2cmdline-{version}.tar.gz",
+        "sha256": "058addde4a28cf2ec5a010e997a47ffe4872bfcf0812b2fbd27c1762762f2ea6",
         "compiler": "c++",
-        "flags": ["-O2", "-w", "-std=c++17", "-DHAVE_CONFIG_H",
+        "flags": ["-O2", "-w", "-std=c++17", "-DHAVE_CONFIG_H", "-mmacosx-version-min=12.0",
                   "-D_FILE_OFFSET_BITS=64", "-D_LARGEFILE_SOURCE", "-D_LARGE_FILES"],
         "sources": ["src/*.cpp"],
         "exclude": ["_test.cpp"],
@@ -153,7 +149,7 @@ def build(name: str, force: bool = False) -> str:
     root = os.path.join(WORK, f"{name}-{version}")
     src = os.path.join(root, "src")
     url = spec["source"].format(version=version)
-    archive = os.path.join(root, os.path.basename(url) + ".tar.gz")
+    archive = os.path.join(root, os.path.basename(url) + ("" if url.endswith(".tar.gz") else ".tar.gz"))
 
     out_name = "zstd" if name == "zstd" else "par2"
     final = os.path.join(VENDOR, out_name)
@@ -163,8 +159,20 @@ def build(name: str, force: bool = False) -> str:
             print(f"· {out_name} {version} already in vendor/ (use --force to rebuild)")
             return final
 
-    print(f"· {out_name}: fetching {url}")
-    fetch(url, archive)
+    bundled = os.path.join(ROOT, 'distribution', 'sources', os.path.basename(archive))
+    if spec.get('sha256') and os.path.isfile(bundled):
+        os.makedirs(root, exist_ok=True)
+        archive = bundled
+    else:
+        print(f"· {out_name}: fetching {url}")
+        fetch(url, archive)
+    if spec.get("sha256"):
+        with open(archive, "rb") as fh:
+            if hashlib.sha256(fh.read()).hexdigest() != spec["sha256"]:
+                raise SystemExit(f"{name}: source checksum mismatch")
+        # Never reuse a previously extracted tree for a pinned build.
+        import tempfile
+        src = tempfile.mkdtemp(prefix="source-", dir=root)
     unpack(archive, src)
 
     if spec.get("config_h"):
@@ -198,6 +206,8 @@ def build(name: str, force: bool = False) -> str:
     tail = ["-o", binary] + sources + spec["libs"]
     print(f"  compiling {len(sources)} files (universal)")
     code, text = run(base + UNIVERSAL + tail, cwd=src if spec["output"] else None, timeout=900)
+    if code != 0 and name == "par2":
+        raise SystemExit(f"par2 universal build failed: {text[-3000:]}")
     if code != 0:
         # Fall back to the host architecture only: an x86_64 slice can be
         # missing from a stripped-down SDK.
@@ -210,7 +220,7 @@ def build(name: str, force: bool = False) -> str:
     code, text = run([binary] + spec["version_args"], timeout=20)
     import re
     m = re.search(spec["version_re"], text)
-    if code not in (0, 1) or not m:
+    if code not in (0, 1) or not m or m.group(1) != version:
         print(text[:500])
         raise SystemExit(f"{name}: built binary does not report a version")
 

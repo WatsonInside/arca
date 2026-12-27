@@ -9,6 +9,8 @@ runtime dependency.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import plistlib
 import shutil
@@ -20,7 +22,7 @@ from pathlib import Path
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 from _paths import build_dir  # noqa: E402
-LOCAL_TMP = os.path.join(ROOT, ".tmp")
+LOCAL_TMP = str(build_dir() / 'bundle-tmp')
 os.makedirs(LOCAL_TMP, exist_ok=True)
 os.environ["TMPDIR"] = LOCAL_TMP
 tempfile.tempdir = LOCAL_TMP
@@ -154,11 +156,67 @@ def build_app_sources(contents):
     log(f"· app sources + engines ({sizes})")
 
 
+def build_workspace(contents):
+    base = Path(ROOT)
+    resources = Path(contents) / 'Resources'
+    inputs = base / 'distribution'
+    files = {}
+    source_digests = {
+        '7z2606-src.tar.xz': 'a4e374c8f864f51df48c2cfd0e1413ec3b2ea030deae852d6a655402ebb61ac4',
+        'par2cmdline-2.1.0.tar.gz': '058addde4a28cf2ec5a010e997a47ffe4872bfcf0812b2fbd27c1762762f2ea6',
+        'zstd-1.5.7.tar.gz': 'eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3',
+    }
+    required = ('protected/main.py', 'distribution/sources/7z2606-src.tar.xz',
+                'distribution/sources/par2cmdline-2.1.0.tar.gz',
+                'distribution/sources/zstd-1.5.7.tar.gz', 'distribution/licenses/CPython.txt')
+    for rel in required:
+        if not (base / rel).is_file():
+            raise ValueError(f'缺少发行资源：{rel}')
+    for name in ('protected', 'sources', 'licenses', 'vendor'):
+        src = (base if name in ('protected', 'vendor') else inputs) / name
+        items = [src/'7zz', src/'zstd'] if name == 'vendor' else sorted(src.rglob('*'))
+        if name == 'sources':
+            items += [base/'scripts'/n for n in ('build_thirdparty.py', '_paths.py')]
+        for item in items:
+            if item.is_symlink():
+                raise ValueError(f'不可打包的工作区文件：{item}')
+            if item.is_dir() or '__pycache__' in item.parts or item.suffix == '.pyc' or item.name == '.DS_Store':
+                continue
+            path = resources / name / (item.name if item.parent == base/'scripts' else item.relative_to(src))
+            path.parent.mkdir(exist_ok=True, parents=True)
+            data = item.read_bytes()
+            if item.name in source_digests and hashlib.sha256(data).hexdigest() != source_digests[item.name]:
+                raise ValueError(f'发行源码摘要不匹配：{item.name}')
+            if item.suffix == '.py':
+                compile(data, str(item), 'exec')
+            if name == 'vendor' and data != (resources/'app/vendor'/item.name).read_bytes():
+                raise ValueError('两种模式的引擎不一致')
+            with path.open('xb') as out:
+                out.write(data)
+            files[str(path.relative_to(resources))] = hashlib.sha256(data).hexdigest()
+    notice = 'THIRD-PARTY-NOTICES.txt'
+    text = ('Arca 1.4.0 · 第三方组件与许可\n'
+            '日常模式和受保护工作区共用以下运行时和工具；PAR2 仅供日常模式。\n'
+            'CPython 3.13.12（裁剪版，macOS arm64）、PyObjC 12.2.2、OpenSSL 3.5.5、SQLite 3.50.4、'
+            'Expat 2.6.3、mpdecimal 4.0.0、bzip2、libffi、liblzma。\n'
+            '以下许可材料中的文件名版本表示许可文本来源，并非运行库版本。\n\n'
+            + (resources/'app/vendor/THIRD-PARTY.md').read_text(encoding='utf-8')
+            + '\n' + '\n'.join(f'—— {key} · SHA-256 {digest} ——\n' + (resources/key).read_text(encoding='utf-8')
+                               for key, digest in files.items() if key.startswith('licenses/'))).encode()
+    (resources/notice).write_bytes(text)
+    files[notice] = hashlib.sha256(text).hexdigest()
+    for name in ('LICENSE', 'NOTICE'):
+        shutil.copyfile(Path(ROOT)/name, resources/name)
+    raw = json.dumps(files, sort_keys=True, ensure_ascii=False, indent=2).encode()
+    (resources/'protected-manifest.json').write_bytes(raw)
+    (resources/'app/workspace_pin.py').write_text(f'DIGEST = {hashlib.sha256(raw).hexdigest()!r}\n')
+
+
 def build_launcher(contents):
     os.makedirs(os.path.join(contents, "MacOS"), exist_ok=True)
     out = os.path.join(contents, "MacOS", APP)
     src = os.path.join(ROOT, "packaging", "launcher.c")
-    cmd = ["clang", "-O2", "-arch", "arm64", "-mmacosx-version-min=12.0",
+    cmd = ["clang", "-O2", "-arch", "arm64", f"-mmacosx-version-min={util.MIN_MACOS}",
            "-o", out, src]
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if r.returncode != 0:
@@ -182,14 +240,14 @@ def build_plist(contents):
         "CFBundleSignature": "????",
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleShortVersionString": util.APP_VERSION,
-        "CFBundleVersion": "1",
-        "LSMinimumSystemVersion": "12.0",
+        "CFBundleVersion": util.APP_BUILD,
+        "LSMinimumSystemVersion": util.MIN_MACOS,
         "LSApplicationCategoryType": "public.app-category.utilities",
         "NSHighResolutionCapable": True,
         "NSRequiresAquaSystemAppearance": False,
         "NSSupportsAutomaticGraphicsSwitching": True,
         "NSPrincipalClass": "NSApplication",
-        "NSHumanReadableCopyright": "Arca 1.0 · 内置 7-Zip (LGPL) · 全部处理均在本机完成",
+        "NSHumanReadableCopyright": f"Arca {util.APP_VERSION} · 内置 7-Zip (LGPL) · 文件在本机处理",
         "LSMultipleInstancesProhibited": True,
         # 快速操作（Finder 右键）不再走 Info.plist 的 NSServices：macOS 27 的
         # pbs 对 ad-hoc 签名 app 的服务「不显示菜单也不投递」（对照实验：Apple
@@ -319,6 +377,8 @@ def smoke_test():
 
 
 def main():
+    if os.path.lexists(BUNDLE):
+        raise SystemExit('请使用新的空构建位置，禁止原地修改已有应用。')
     if not os.path.isfile(os.path.join(PY_SRC, "bin", "python3.13")):
         raise SystemExit(f"未找到 CPython 运行时：{PY_SRC}，请设置 ARCA_PYTHON")
     contents = os.path.join(BUNDLE, "Contents")
@@ -326,6 +386,7 @@ def main():
     build_plist(contents)
     build_runtime(contents)
     build_app_sources(contents)
+    build_workspace(contents)
     build_launcher(contents)
     normalize_modes()
     resign_runtime(contents)

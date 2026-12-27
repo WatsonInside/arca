@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -764,17 +765,37 @@ def _interrupted_note(mode: str) -> str:
             "请检查任务对应的输出位置。")
 
 
+def _check_work_space(directory, size, parity=0):
+    """Check the actual output volume again after queueing, not a quota."""
+    need = max(0, int(size or 0))
+    need += need * max(0, min(50, int(parity or 0))) // 100
+    try:
+        free = shutil.disk_usage(directory).free
+    except OSError as exc:
+        raise eng.EngineError("无法核对目标磁盘剩余空间，请检查保存位置后重试。",
+                              code=util.error_code(exc), target=directory) from exc
+    if free < need + (64 << 20):
+        raise eng.EngineError("磁盘剩余空间不足：预计需要 %s，另需保留 64 MiB，可用 %s"
+                              % (util.human_size(need), util.human_size(free)),
+                              code="no_space", recovery=util.recovery_for("no_space"),
+                              target=directory)
+
+
 def make_compress_task(mgr: JobManager, opts: dict):
-    requested_opts = opts
+    requested_opts = dict(opts, inputs=tuple(opts['inputs']))
+    directory = os.path.dirname(os.path.abspath(opts['output']))
+    expected = util.directory_identity(directory)
 
     def task(job: Job):
         resolution = resources.resolve_threads(requested_opts.get("threads", 0))
         opts = dict(requested_opts)
         opts["threads"] = resolution["resolvedThreads"]
         job.update(result={**job.result, **resolution})
-        inputs = [p for p in opts["inputs"] if os.path.exists(p)]
+        inputs = opts["inputs"]
         if not inputs:
             raise eng.EngineError("没有可压缩的文件")
+        if not all(os.path.exists(p) for p in inputs):
+            raise eng.EngineError("文件不存在或已移走，请重新选择。", code="path_missing")
         job.update(phase="正在扫描", item="", total=0, done=0, percent=0,
                    speed=0, eta=None)
         last_count = 0
@@ -804,6 +825,15 @@ def make_compress_task(mgr: JobManager, opts: dict):
         rel = [os.path.relpath(os.path.abspath(p), base) for p in inputs]
         cmd_opts = dict(opts)
         cmd_opts["relative"] = rel
+
+        # Keep 1.3's visible partial outputs, but do not rely on the old name
+        # check at enqueue time or run an updater against a newly arrived file.
+        if util.directory_identity(directory) != expected:
+            raise _engine_error(util.dest_changed_error(directory, 'replaced'))
+        _check_work_space(directory, total, opts.get('par2Percent'))
+        if archtxn.output_exists(opts['output']):
+            raise eng.EngineError("压缩目标已出现同名文件，请重新选择。",
+                                  code="exists", target=opts['output'])
 
         if opts["format"] == "tar.zst":
             return _compress_zstd(job, mgr, opts, inputs, base, total)
@@ -840,9 +870,15 @@ def make_compress_task(mgr: JobManager, opts: dict):
                 info["message"] = "压缩失败"
             raise _engine_error(info)
 
+        if code == 1 and opts.get('_txn') is not None:
+            archtxn.abort(opts['_txn'])
+            raise eng.EngineError('压缩存在警告，无法确认输入完整，未替换旧归档。')
+
         entry = mgr.engine.resolve(opts["output"])
         files = mgr.engine.parts(entry) or [entry]
         files = [f for f in files if os.path.exists(f)]
+        if not files and opts.get('format') != 'rar':
+            raise eng.EngineError('压缩没有生成文件')
         warning = eng.describe_error(log, code) if code == 1 else ""
         if _txn_commit(job, mgr, opts, total, files, warning):
             return
@@ -958,6 +994,7 @@ def _txn_commit(job: Job, mgr: JobManager, opts: dict, total: int,
         raise eng.EngineError("压缩没有生成文件")
     job.update(phase="正在校验新归档")
     try:
+        txn.verified = archtxn.inventory(files)
         archtxn.verify(mgr.engine, files, opts.get("password") or "",
                       opts.get("format") or "")
     except Exception:
@@ -1097,10 +1134,19 @@ def make_extract_task(mgr: JobManager, opts: dict):
                     raise _engine_error(util.dest_changed_error(path, 'replaced'))
 
         check_directories()
-        if explicit and not fresh and dest not in identities:
+        if not fresh and dest not in identities:
             identities[dest] = util.directory_identity(dest)
         before = None if fresh else _snapshot_tree(dest)
         check_directories()
+        # Direct callers may request a nested destination which does not exist
+        # yet. Find its existing ancestor, not the archive's source volume.
+        capacity_root = os.path.abspath(dest)
+        while not os.path.exists(capacity_root):
+            parent = os.path.dirname(capacity_root)
+            if parent == capacity_root:
+                break
+            capacity_root = parent
+        _check_work_space(capacity_root, opts.get('totalBytes'))
         try:
             if not explicit:
                 os.makedirs(dest, exist_ok=not fresh)
@@ -1126,12 +1172,19 @@ def make_extract_task(mgr: JobManager, opts: dict):
                 info = util.os_error_info(exc, target=dest, creating=True)
             raise _engine_error(info)
 
+        if fresh:
+            identities[dest] = util.directory_identity(dest)
+
         def guarded(run):
             # 失败与取消同策：fresh 删本次新建目录；merge 只清本次新增文件与
             # 新建空目录，既有文件/其他任务产物保留。
             try:
+                check_directories()
                 return run()
             except Exception:
+                # A folder swapped out during extraction no longer belongs to
+                # this job. Never run snapshot cleanup against the replacement.
+                check_directories()
                 _rollback_extract(dest, fresh, before)
                 raise
 
@@ -1146,12 +1199,12 @@ def make_extract_task(mgr: JobManager, opts: dict):
         # A Windows-made ZIP stores GBK names without the UTF-8 flag; 7-Zip
         # turns them into private-use characters.  Decode the directory
         # ourselves in that one case (see zipfix for the guards).
-        plan = None
-        if not opts.get("password"):
-            try:
-                plan = zipfix.plan(entry)
-            except OSError:
-                plan = None
+        # A supplied (or remembered) password does not imply encryption.
+        # plan() checks the actual ZIP flags and declines encrypted members.
+        try:
+            plan = zipfix.plan(entry)
+        except OSError:
+            plan = None
         if plan:
             return guarded(lambda: _extract_zipfix(job, entry, dest, opts, plan,
                                                    fresh, entries))
@@ -1443,12 +1496,12 @@ def _cleanup_outputs(opts, after_ts: float | None = None):
             archtxn.abort(txn)
         except Exception:  # noqa: BLE001
             pass
+        return
     try:
         entry = opts["output"]
-        base = entry[:-4] if re.search(r"\.\d{3}$", entry) else entry
-        import glob as _g
-        for f in _g.glob(_g.escape(base) + "*"):
-            if not (f == entry or re.search(r"\.\d{3}$", f)):
+        split = int(opts.get('splitBytes') or 0) > 0
+        for f in (archtxn._glob_parts(entry) if split else [entry]):
+            if os.path.islink(f) or not os.path.isfile(f):
                 continue
             try:
                 # 容差覆盖粗粒度 mtime，避免把本任务自己的产物当成既有文件。
