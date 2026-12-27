@@ -6,7 +6,7 @@
 ## 这个项目是什么
 
 Arca：macOS 原生压缩/解压应用。C 启动器（dlopen libpython）+ Python/pyobjc 后端 +
-本地 HTTP + 无框架前端（WKWebView）。内置 7-Zip 26.05 / zstd 1.5.7 / par2 1.4.0（universal）。
+本地 HTTP + 无框架前端（WKWebView）。内置 7-Zip、zstd 和 par2，版本以当次发行包实测为准。
 单仓库、单人维护；已有 CI workflow（`.github/workflows/ci.yml`）。2026-11-07 已在
 GitHub 远端手动跑通 full（run 42284502991，head f503dc9，33/33，full job 4m49s）
 与 quick（run 42287171456，head 62edb0e，32s）；2026-11-07 对 main `2d718c1` 又跑通一次 full（run 42325009449，33/33，compress-draft 65、partial-extract 37）；nightly 未启用、PR 实战未验证。
@@ -31,7 +31,7 @@ GitHub 远端手动跑通 full（run 42284502991，head f503dc9，33/33，full j
 ## 常用命令（等价 Makefile）
 
 ```bash
-make test          # 全量门禁（33 套件，~3 分钟，发布前必须过）
+make test          # 全量门禁（以 scripts/all_test.py 的 SUITES 为准，发布前必须过）
 ARCA_BUILD_DIR=/tmp/arca-build make test   # 构建/测试产物换目录（默认 build/ 符号链接不动）
 build/venv/bin/python -S -E -B scripts/release_check.py   # 只读发布预检（资产/摘要/provenance）
 make test-fast     # node --check + design_audit + selftest + progress（快速反馈）
@@ -65,7 +65,7 @@ build/Arca-test.app/Contents/MacOS/Arca --headless --port-file build/port-x.json
   `build/venv/bin/python -S -E -B scripts/fuzz_soak_test.py --soak-seconds 2100 --heartbeat 30 --json build/soak-<ts>.json`。
 - README 徽章/示例文件名的版本号由 `scripts/publish.py` 自动同步，不要手改。
 
-## 测试矩阵速查
+## 测试矩阵速查（历史计数，不能代替当次测试报告）
 
 | 套件 | 测什么 |
 | --- | --- |
@@ -91,6 +91,8 @@ build/Arca-test.app/Contents/MacOS/Arca --headless --port-file build/port-x.json
 2. `make test-fast`
 3. 相关套件单跑
 4. 交给用户确认后 → `make test` 全量 → bump 版本（src/arca/util.py APP_VERSION）
-   → bundle + package + publish（README 徽章自动同步）→ **经用户确认后**再推 tag/Release。
+   → bundle + package + publish（README 徽章自动同步）。每次发版或修改发行说明，都按
+   [发布核对清单](docs/RELEASE-CHECKLIST.md) 检查首页、横幅、更新日志和资产，列出拟推送范围，
+   **经用户确认后**再执行对应的远端操作。发布后回读公开页面，报告通过项和未验证项。
 5. 发布产物就绪后，**把本地链接直接贴给用户供本机测试**（Markdown 链接）：
    安装包 `dist/Arca-<版本>.dmg`、免装直开 `release/Arca.app`。

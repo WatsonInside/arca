@@ -10,16 +10,48 @@
   <img src="https://img.shields.io/badge/%E6%96%87%E4%BB%B6-%E4%B8%8D%E4%B8%8A%E4%BC%A0-10a35a?style=flat-square" alt="文件不上传">
 </p>
 
-Arca 是一个 macOS 原生压缩 / 解压工具。它不追求"支持一切格式"，而是把四种常用格式做到位：
-**看清里面有什么、选对参数、知道会发生什么**，然后才开始。
+**Arca 是为 macOS 打造的原生压缩、解压与文件保护工具。** 拖入压缩包，先看目录树，只取需要的文件。处理重要资料时，可以在受保护工作区里操作副本，核对后再导出。文件处理在本机完成，不上传文件。
 
-- 原生窗口（NSWindow + WKWebView），不是网页壳子；拖放、右键、默认打开方式都接进系统。
-- 内置 7-Zip 26.06 / zstd 1.5.7 / par2 2.1.0，装完即用，不需要额外装命令行工具。
-- 全程本机完成，文件不上传。联网只有两件事：检查更新（装不装由你决定），以及一条可关闭的匿名使用统计（见下文，首次启动时会先征求你的同意）。
+**Apple Silicon · macOS 27.0 或更高版本**　｜　[完整更新日志](https://github.com/WatsonInside/arca/releases/tag/v1.4.0) · [SHA-256 校验清单](https://github.com/WatsonInside/arca/releases/download/v1.4.0/SHA256SUMS)
 
-[1.4.0 更新说明](docs/RELEASE-1.4.0.md) · 受保护工作区、覆盖压缩恢复与空间检查、PAR2 2.1.0。
+<p align="center">
+  <a href="https://github.com/WatsonInside/arca/releases/download/v1.4.0/Arca-1.4.0.dmg"><img src="https://img.shields.io/badge/下载_DMG-拖放安装-5757cc?style=for-the-badge" alt="下载 DMG · 拖放安装"></a>
+  <a href="https://github.com/WatsonInside/arca/releases/download/v1.4.0/Arca-1.4.0.pkg"><img src="https://img.shields.io/badge/下载_PKG-安装器-146e90?style=for-the-badge" alt="下载 PKG · 安装器"></a>
+</p>
 
-真实界面是这样的（浅色与深色都跟随系统）：
+> 两种安装包选一个即可。未使用 Developer ID 发行签名，未做 Apple 公证。若 macOS 阻止安装或打开，请停止操作，不要关闭系统保护。
+
+<p align="center">
+  <img src="./assets/readme/section-install.svg" width="100%" alt="01 装一个，右键就能用">
+</p>
+
+## 下载与安装
+
+从 1.3.0 升级到 1.4.0 请**手动安装**。Intel Mac 或 macOS 26 及更早系统请保留原版。旧版更新器不会检查新的系统要求，所以本次不提供应用内更新包；看到「缺少唯一的应用更新资产」时无需重试。
+
+1. 退出 Arca，先独立备份应用和资料。两种安装方式都可能替换已有应用。
+2. 在[发行页](https://github.com/WatsonInside/arca/releases/latest)选择 **DMG** 或 **PKG**。在终端运行下面对应的一行，与校验清单里的同名条目对照。摘要不同请勿安装；摘要相同只说明文件一致，不能证明发布者身份。
+3. 打开 DMG 将 **Arca** 拖到「应用程序」，或双击 PKG 按安装器提示操作。
+
+```bash
+shasum -a 256 ~/Downloads/Arca-1.4.0.dmg
+shasum -a 256 ~/Downloads/Arca-1.4.0.pkg
+```
+
+## 1.4.0 有什么新变化？
+
+| 你想做什么 | 这次的变化 |
+| --- | --- |
+| 整理重要资料，不改原件 | 新增[受保护工作区](#受保护工作区)，在副本上操作，支持备份、恢复和故障检查。 |
+| 用新压缩包替换旧包 | 替换前核对归档；排队时源文件消失或目标被占用，不再默默漏掉文件或覆盖新目标。 |
+| 批量解压或制作分卷 | 开始执行前复查目标盘空间，改进部分 Windows ZIP 的中文文件名识别，收紧失败后的清理范围。 |
+| 修复损坏的资料 | 内置 par2cmdline 2.1.0，支持并行加载恢复分卷，优化损坏文件扫描。 |
+
+[阅读完整变更与测试范围](docs/RELEASE-1.4.0.md) · [查看历次发布](https://github.com/WatsonInside/arca/releases)
+
+### 界面预览
+
+日常模式：压缩、解压、深色外观与设置。受保护工作区的界面见下方独立章节。
 
 <p align="center">
   <img src="./assets/shots/01-compress.png" width="49%" alt="压缩页：格式、级别、分卷、密码，渐进披露">
@@ -33,52 +65,12 @@ Arca 是一个 macOS 原生压缩 / 解压工具。它不追求"支持一切格�
 ---
 
 <p align="center">
-  <img src="./assets/readme/section-install.svg" width="100%" alt="01 装一个，右键就能用">
-</p>
-
-**方式一 · 下载安装包**（推荐）
-
-**从 1.4.0 起需要 Apple Silicon Mac，最低系统为 macOS 27.0。** 如果仍在使用 macOS 26 或更早版本，请保留原版，不要在旧版应用内接受此次更新。
-
-到 [Releases](https://github.com/WatsonInside/arca/releases/latest) 下载最新版：
-
-| 产物 | 文件名 | 说明 |
-| --- | --- | --- |
-| 磁盘映像 | `Arca-<版本>.dmg` | 打开后把 **Arca** 拖进 **Applications** |
-| 安装包 | `Arca-<版本>.pkg` | 双击安装，含欢迎页与许可页 |
-
-此次只提供手动安装。旧版更新器不检查最低系统要求，检查更新时可能提示缺少更新资产。安装前请退出 Arca，独立备份应用和资料，并核对 SHA-256。
-
-```bash
-# 校验下载是否完整（摘要与 Release 里的 .sha256 一致）
-shasum -a 256 ~/Downloads/Arca-1.4.0.dmg
-```
-
-**方式二 · 从源码构建**
-
-```bash
-export ARCA_BUILD_DIR="$(mktemp -d)"
-make setup  # 使用 CPython 3.13.12
-# 按 docs/BUILD-PREFLIGHT.md 准备独立的可嵌入运行时并设置 ARCA_PYTHON
-make bundle
-```
-
-> 未使用 Developer ID 发行签名，未做 Apple 公证。如果 macOS 阻止安装或打开，请停止操作，不要关闭系统保护。
-
----
-
-<p align="center">
   <img src="./assets/readme/section-formats.svg" width="100%" alt="02 四种格式，能力边界写在界面上">
 </p>
 
-三种进入方式，取决于你手上的东西：
+## 日常模式：格式与功能
 
-1. **拖进窗口** —— 压缩页拖文件，解压页拖归档；拖进来就能看到目录树。
-2. **Finder 右键** —— 选中文件（可多选）→ 快速操作 → 「用 Arca 压缩 / 解压」。
-   默认先到参数页，想一键直压可在设置里打开「右键后直接开始压缩」。
-3. **双击归档** —— 设置里一键把 ZIP / 7Z / RAR 等 **九种格式**交给 Arca，随时可恢复系统默认。
-
-快捷键：`⌘1` 压缩 · `⌘2` 解压 · `⌘3` 任务 · `⌘O` 选择文件 · `⌘↵` 开始 · `Esc` 关闭面板。
+内置 **7-Zip 26.06、zstd 1.5.7、par2cmdline 2.1.0**。解压 RAR 不需要额外安装工具；创建 RAR 则需另行配置 WinRAR 命令行工具。
 
 | 能力 | 7Z | ZIP | TAR.ZST | RAR |
 | --- | --- | --- | --- | --- |
@@ -90,45 +82,50 @@ make bundle
 | 隐藏文件名 | ✅ `-mhe=on` | — 格式限制 | — | ✅ 有引擎时 |
 | PAR2 恢复记录 | ✅ 可选 | ✅ 可选 | ✅ 可选 | ⚠️ 需 WinRAR |
 
-「—」不是没做完，而是格式边界：zstd 是纯字节流，没有"密码"和"分卷"的概念，
-所以界面上这两行会直接不渲染，而不是显示出来再静默忽略。同理，RAR 标签会带「需配置」标记，
-点它不会假装选中，而是直接把你送到设置里的 WinRAR 那一行。
+- **选择性解压**：在目录树中勾选文件或子目录，确认选中项数量后再解压。TAR.ZST 是单流格式，不支持选择性解压、分卷或加密。
+- **中文文件名**：自动识别常见的 GBK 编码 ZIP，减少在 Windows 与 Mac 间传递文件时的乱码。
+- **加密归档**：目录也被加密时，先输入密码才能看到内容。需要隐藏文件名时可选 7Z。
 
+## 受保护工作区
 
-几个用起来才会注意到的细节：
+比如要从一批客户资料里整理出交付件，可以先导入副本，解压、筛选并核对目录结构，最后只导出确认过的结果。日常模式的设置、历史记录和密码不会自动迁入。
 
-- **只解压需要的条目**：解压页可勾选 / 全选 / 清空，主按钮写明「解压选中 N 项」；默认全选仍是整包解压，7Z / ZIP / RAR 支持，单流 `.zst` 会明确禁用而不是偷偷整包解。
-- **危险信息走行内**，不弹窗。加密归档读不到目录时，列表区直接写"目录已加密 — 输入密码后可查看内容"。
-- **压缩前先算空间**，解压前也算一遍，装不下就当场说，不会写到一半失败。
-- **GBK 文件名自动修复**：Windows 打的 ZIP 解出来不再是乱码。
-- **任务不会被打断**：压缩或解压进行中，应用/引擎/组件更新会拒绝执行并告诉你还有几个任务在跑。
-- **PAR2 是 opt-in**：3% / 5% / 10% / 15% 可选，开启时给出冗余体积预估；支持单卷模式。
-
----
+1. 在菜单栏选择 **工作区 → 新建受保护工作区…**，使用本地 APFS 磁盘上的空目录。
+2. 在工作区窗口选择 **从本机导入…**。只处理主动导入的副本；点开头的隐藏项目会跳过，不支持链接和文件包。
+3. 选择已导入的内容，压缩或解压后按 `⇧⌘R` 查看本次输出。核对后用 **导出结果…** 交付，保留文件夹层级，不覆盖已有同名文件。
 
 <p align="center">
-  <img src="./assets/readme/section-deep.svg" width="100%" alt="03 深水区：为什么这么做">
+  <img src="./assets/shots/16-workspace.png" width="90%" alt="Arca 受保护工作区：选择已导入的项目，保存到本次输出">
+  <br><sub>1.4.0 空白工作区的前端实拍。原生窗口另有本机导入与结果导出按钮。</sub>
 </p>
 
-四个不太显然的决定，完整理由见 [`docs/ENGINEERING-NOTES.md`](docs/ENGINEERING-NOTES.md)：
+### 文件安全与恢复
 
-| 决定 | 为什么 |
+| 情况 | 怎么处理 |
 | --- | --- |
-| C 启动器 `dlopen` libpython，不用 PyInstaller | bootloader 会重写自身签名，反复重签在受限环境里不稳定；手写启动器能保住每个二进制的原始签名 |
-| UI 用 WKWebView，窗口用原生 | 压缩工具的价值在信息密度（进度、速度、分卷列表、密码强度），Web 层做这些更干净；窗口、文件面板、菜单仍是原生的 |
-| `.tar.zst` 而不是"给 7z 加个编码器" | 7-Zip 至今没有 zstd 方法号，私有扩展等于别的工具打不开；`tar + zstd` 所有工具都认 |
-| PAR2 而不是 RAR5 恢复记录 | RAR5 恢复记录是 WinRAR 私有特性（macOS 上无法创建/修复）；PAR2 是唯一跨工具的事后追加标准 |
+| 想在操作前留一个备份点 | 退出工作区窗口，选择 **工作区 → 备份工作区…**，预览后建立备份点。 |
+| 需要恢复以前的状态 | 选择 **打开工作区或恢复备份…**，恢复到新的空白工作区。完整性校验失败时会停止，恢复后不会自动重跑历史任务。 |
+| 工作区任务异常中断 | 通过 **检查与处理故障…** 查看中断阶段、文件和摘要，另存现场副本。不能确认文件归属时先保留现场。 |
+| 日常模式里覆盖压缩被中断 | 重新启动时会核对原归档与暂存文件。只有归属明确才继续处理；遇到冲突会保留现场，不凭名称猜测删除。 |
 
-**应用自更新**走 GitHub Releases，与引擎更新共用一套"检查 → 中文说明 → 手动确认 → 校验 → 安装"流程：
+**工作区不是加密保险箱，备份点也不能代替异地或独立介质上的备份。** 日常模式和工作区的功能范围不同，上方格式表仅适用于日常模式。
 
-```text
-启动静默检查（可在设置里关掉）
-   → 有新版本：弹窗写清 当前 → 最新、发布说明
-   → 点「下载并更新」才下载：进度 / 体积 / 速度
-   → SHA256 必须与 sidecar 逐字相同，否则放弃
-   → 替换应用包，旧包留作恢复；点「立即重启」由外部 shell 等进程退出后打开新版本
-   → 新版本成功启动后清理旧包；启动失败则保留并提示人工恢复路径
-```
+### PAR2 能修复什么？
+
+制作归档时可选 3%、5%、10% 或 15% 的冗余数据。例如为一组分卷生成 PAR2 后，若有分卷缺失或部分数据损坏，可以先校验，再尝试用恢复数据重建。**能否修复取决于可用恢复块是否足够**，请同时保留归档和对应的 PAR2 文件。
+
+## Finder 与快捷键
+
+1. **拖进窗口** —— 压缩页拖文件，解压页拖归档；拖进来就能看到目录树。
+2. **Finder 右键** —— 选中文件（可多选）→ 快速操作 → 「用 Arca 压缩 / 解压」。
+   默认先到参数页，想一键直压可在设置里打开「右键后直接开始压缩」。
+3. **双击归档** —— 设置里一键把 ZIP / 7Z / RAR 等 **九种格式**交给 Arca，随时可恢复系统默认。
+
+快捷键：`⌘1` 压缩 · `⌘2` 解压 · `⌘3` 任务 · `⌘O` 选择文件 · `⌘↵` 开始 · `Esc` 关闭面板。
+
+## 隐私与更新
+
+**本机处理**：归档、解压和修复不上传你的文件。日常模式可以联网检查和下载更新；匿名使用统计另行征求同意。
 
 **匿名使用统计**：为估算安装量与活跃设备，首次启动与每日首次启动各发送一条记录。不收集
 文件名、路径、压缩内容或密码；为区分安装与每日活跃，会在本机保存一个随机标识，并随
@@ -136,58 +133,69 @@ App 版本、macOS 大版本与架构一起发送。首次启动时先询问（�
 发送；之后可随时在「设置 → 更新来源与隐私」中修改或查看发送内容。聚合口径与对外数据
 接口见 [docs/STATS-API.md](docs/STATS-API.md)。
 
-**质量门禁**（`scripts/all_test.py` 一条命令跑完，33 个套件）：
+**应用更新**：对于提供应用内更新包的版本，确认下载后会校验 SHA-256，并在替换前核对系统要求。正在处理任务或工作区尚未退出时，请先完成操作再更新。**1.3.0 → 1.4.0 仅限手动安装。**
 
-| 套件 | 覆盖 |
-| --- | --- |
-| integrity 97 / selftest 58 | 引擎与组件、zstd / PAR2 全链路、Finder 集成 |
-| menu 103 / acceptance 22 | 真实 UI 交互（CDP 驱动）、HTTP 行为探针 |
-| keyring 53 / appupdate 54 | 钥匙串与触控 ID、应用自更新（磁盘缓存/304/stale） |
-| components 15 | 7-Zip 双源与组件更新安全（T14/T15） |
-| release-check 10 | 只读发布预检（资产/摘要/tar 安全/签名状态/测试 provenance） |
-| stats 21 | 匿名统计客户端状态机与日志聚合口径 |
-| update 38 / update-long 40 | 引擎更新全流程（默认受控 fixture；真实安装下载仅显式 `--full-update`） |
-| partial-extract 37 / fuzz-soak 6 | 选择性解压与异常回滚、损坏/截断/穿越/低磁盘冒烟 |
-| overwrite-txn 11 | 覆盖压缩的可恢复替换：staging、同卷 rename、崩溃前滚、PAR2 best-effort |
-| single-instance 5 | 同 HOME 单实例锁：第二实例拒绝、不同 HOME 隔离、并发启动唯一胜者 |
-| retry-plan 8 | 中断任务预填重开：安全参数白名单、journal v2 恢复、源/条目缺失契约 |
-| interrupt-recovery 5 | 崩溃/中断后的状态、任务日志与回滚边界（真实 .app + 隔离 HOME） |
-| jobwait 7 / menu-cleanup 9 | 任务等待时序、测试收尾策略 |
-| shutdown 11 / extract-safety 10 | 取消/退出子进程有界收尾、解压写入边界与危险条目拒绝 |
-| compress-draft 65 | 压缩草稿生命周期、取消状态与目录隔离（真实 UI→HTTP→磁盘） |
+## 质量与可靠性
+
+1.4.0 发布前通过 **42 套本地隔离回归测试**，包括压缩与解压、菜单操作、任务中断和更新流程。另用合成资料验证了 1.3.0 与 1.4.0 之间的升级回退、工作区备份恢复、损坏备份拒绝恢复和 PAR2 双向修复。未测试真实个人资料迁移、真实钥匙串操作或系统级安装。
+
+[测试套件定义](scripts/all_test.py) · [发布核对清单](docs/RELEASE-CHECKLIST.md) · [构建与预检](docs/BUILD-PREFLIGHT.md)
+
+---
+
+<p align="center">
+  <img src="./assets/readme/section-deep.svg" width="100%" alt="03 深水区：为什么这么做">
+</p>
+
+## 技术架构与源码构建
+
+原生窗口负责文件选择、菜单和系统集成，WKWebView 展示目录树、任务进度和参数。C 启动器加载内嵌 CPython，日常模式与受保护工作区分进程运行。设计取舍见[工程笔记](docs/ENGINEERING-NOTES.md)。
+
+<details>
+<summary>查看应用目录与模块分工</summary>
 
 ```
 Arca.app/Contents/
 ├── MacOS/Arca                  C 启动器（dlopen libpython，进程保持 MacOS/Arca）
 ├── Resources/python/           内嵌 CPython 3.13 + pyobjc
+├── Resources/protected/        受保护工作区的独立前端与后端
 └── Resources/app/
     ├── arca/engine.py          7-Zip 封装：命令、进度解析、错误文案
     ├── arca/zst.py             .tar.zst 流式压缩 / 解压
     ├── arca/par2.py            PAR2 生成、校验、修复
     ├── arca/jobs.py            任务队列：可取消、进度/ETA、历史
+    ├── arca/archtxn.py         覆盖压缩与中断恢复
+    ├── arca/workspaces.py      工作区管理与启动
     ├── arca/appupdate.py       GitHub Releases 自更新
     ├── arca/server.py          本地 HTTP API（随机端口 + token）
     ├── arca/web/               前端（无框架：状态渲染 + 右键菜单）
-    └── vendor/                 7zz · zstd · par2（universal + 许可证）
+    └── vendor/                 7zz · zstd · par2 与许可
 ```
 
-**已知限制**（完整 12 条在[工程笔记](docs/ENGINEERING-NOTES.md#已知限制)）
+</details>
+
+按照[构建预检](docs/BUILD-PREFLIGHT.md)准备独立运行时，使用全新的构建目录：
+
+```bash
+export ARCA_BUILD_DIR="$(mktemp -d)"
+make setup  # 使用 CPython 3.13.12
+# 按 docs/BUILD-PREFLIGHT.md 准备独立的可嵌入运行时并设置 ARCA_PYTHON
+make bundle
+```
+
+## 已知限制
 
 1. **未做 Developer ID 签名及公证**：首次打开可能被阻止。Touch ID 保护密码暂时不可用
    （钥匙串 ACL 需要签名 entitlement）。
 2. **RAR 创建**依赖本机 WinRAR 命令行；解压开箱可用。
 3. **`.tar.zst` 不支持加密与分卷**：zstd 是流格式，需要保密或分卷请用 7Z / ZIP。
 4. **组件更新需要本机编译器**（Xcode Command Line Tools）：zstd 与 par2 在本机编译安装。
-5. **崩溃/中断不自动续传**：重开会把上次未完成的任务标成「中断」并说明产物可能不完整，
-   半成品保留；不做自动续传/自动重放，但 R5a 起支持**预填重开**——点「重试」只把
-   安全参数填回压缩页/解压预览，需用户确认后提交，加密任务需重新输入密码。
+5. **中断后不会自动重跑整个任务**：可通过「重试」预填安全参数，确认后重新提交，加密任务需重新输入密码。覆盖压缩的中断恢复只处理文件替换阶段。
 
----
+更多说明见[工程笔记中的已知限制](docs/ENGINEERING-NOTES.md#已知限制)。
+
+## 开源许可
 
 许可说明见 [`NOTICE`](NOTICE) 与 [`vendor/THIRD-PARTY.md`](vendor/THIRD-PARTY.md)：
 应用本体 Apache-2.0，内置的 7-Zip（LGPL-2.1 + unRAR 限制）、zstd（GPL-2.0 / BSD-3-Clause）、
 par2cmdline（GPL-2.0）各自随包附带许可证。
-
-<p align="center">
-  <sub>这份 README 的首图与章节标题是手写 SVG，正文与命令留在 Markdown —— 能搜索、能复制、能维护。</sub>
-</p>

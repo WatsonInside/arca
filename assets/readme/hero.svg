@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="400" viewBox="0 0 1200 400"
      role="img" aria-labelledby="title desc">
-  <title id="title">Arca — macOS 上的压缩与解压</title>
+  <title id="title">Arca — macOS 原生压缩、解压与文件保护</title>
   <desc id="desc">左侧是项目名与一句话说明：拖进去、看清楚、再开始；右侧是一条真实的处理流程：文件经归档箱得到带分卷与 PAR2 恢复记录的 7z 归档。</desc>
 
   <defs>
@@ -15,7 +15,7 @@
   <g id="title-block" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">
     <text x="64" y="148" font-size="80" font-weight="700" letter-spacing="-1.5" fill="#f4f5f9">Arca</text>
     <text x="66" y="196" font-size="26" fill="#b3b9c9">拖进去，看清楚，再开始。</text>
-    <text x="66" y="232" font-size="19" fill="#8d94a6">macOS 原生 · 内置 7-Zip 26.05 / zstd 1.5.7 / par2 1.4.0</text>
+    <text x="66" y="232" font-size="19" fill="#a6adbf">macOS 原生 · 7-Zip 26.06 / zstd 1.5.7 / PAR2 2.1.0</text>
 
     <g font-size="19" font-weight="600" fill="#e3e6ef">
       <rect x="66" y="266" width="78" height="38" rx="19" fill="#ffffff" fill-opacity="0.07"/>
@@ -24,8 +24,8 @@
       <text x="172" y="291">ZIP</text>
       <rect x="248" y="266" width="128" height="38" rx="19" fill="#ffffff" fill-opacity="0.07"/>
       <text x="266" y="291">TAR.ZST</text>
-      <rect x="386" y="266" width="132" height="38" rx="19" fill="#ffffff" fill-opacity="0.05"/>
-      <text x="404" y="291" fill="#a6adbf">RAR · 只读</text>
+      <rect x="386" y="266" width="276" height="38" rx="19" fill="#ffffff" fill-opacity="0.05"/>
+      <text x="524" y="291" text-anchor="middle" fill="#c0c6da">RAR · 创建需 WinRAR</text>
     </g>
   </g>
 
@@ -75,6 +75,6 @@
     <line x1="64" y1="336" x2="1136" y2="336" stroke="#ffffff" stroke-opacity="0.10"/>
     <text x="64" y="376">全程本机完成，文件不上传</text>
     <text x="446" y="376">AES-256 · 分卷 · PAR2 恢复记录</text>
-    <text x="852" y="376">Finder 右键 · 自更新</text>
+    <text x="852" y="376">受保护工作区 · 备份与恢复</text>
   </g>
 </svg>
